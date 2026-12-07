@@ -33,12 +33,10 @@ def _stage_and_convert_role(dcm2niix_bin, role_id, dicom_files, work_dir, allow_
     os.makedirs(dcm_dir, exist_ok=True)
     os.makedirs(nii_dir, exist_ok=True)
 
+    # Physically copy DICOMs out of GE's image pool into /tmp (strict read-only isolation — never symlink)
     for idx, src in enumerate(dicom_files, 1):
         dst = os.path.join(dcm_dir, "IM_{0:05d}.dcm".format(idx))
-        try:
-            os.symlink(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
+        shutil.copy2(src, dst)
 
     cmd = [dcm2niix_bin, "-g", "i", "-z", "i", "-b", "y", "-f", "input", "-o", nii_dir, dcm_dir]
     if log_cb:
@@ -360,7 +358,12 @@ def run(
                 qc_source = (conv["nifti_data"], conv["nifti_zooms"])
 
             _prog(0.85 + 0.08 * (idx / max(1, len(volume_jobs))), "Importing '{0}' into GE database...".format(sdesc))
-            inst = ge_db.install_dicom_dir(ge_import_dir, log_cb=_log)
+            inst = ge_db.install_dicom_dir(
+                ge_import_dir,
+                log_cb=_log,
+                exam_id=exam_info["exam_id"],
+                expected_series_uid=conv["series_uid"],
+            )
             imported_series.append({
                 "output_id": out_spec["id"],
                 "series_number": ser_num,
@@ -385,7 +388,12 @@ def run(
                 series_description=qc_spec["series_description"],
                 title_text="{0} QC SUMMARY".format(manifest["ge"]["app_name"]),
             )
-            inst = ge_db.install_dicom_dir(qc_dir, log_cb=_log)
+            inst = ge_db.install_dicom_dir(
+                qc_dir,
+                log_cb=_log,
+                exam_id=exam_info["exam_id"],
+                expected_series_uid=qc_res["series_uid"],
+            )
             imported_series.append({
                 "output_id": qc_spec["id"],
                 "series_number": qc_ser_num,

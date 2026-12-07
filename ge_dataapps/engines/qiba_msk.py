@@ -280,7 +280,12 @@ def run(
                 ds = pydicom.dcmread(rf)
                 nifti_dicom._finalize_dicom_slice(ds, u16, meta, suid, ser_num, desc, "DERIVED\\PRIMARY\\OTHER", "QIBA MSK", idx)
                 ds.save_as(os.path.join(d, "IM_{0:05d}.dcm".format(idx)), write_like_original=False)
-            inst = ge_db.install_dicom_dir(d, log_cb=_log)
+            inst = ge_db.install_dicom_dir(
+                d,
+                log_cb=_log,
+                exam_id=exam_info["exam_id"],
+                expected_series_uid=suid,
+            )
             imported.append({"series_number": ser_num, "series_description": desc, "series_uid": suid, "image_count": inst["installed_count"]})
 
         _prog(0.82, "Importing QIBA MSK Cartilage Labels & T1rho/T2 maps into GE DB...")
@@ -303,7 +308,12 @@ def run(
             labels_3d, (1.0, 1.0, 1.0), dess_refs[0], qc_dir, next_qc, "QIBA MSK QC Report",
             "QIBA MSK QC REPORT", extra_lines=qc_lines,
         )
-        inst = ge_db.install_dicom_dir(qc_dir, log_cb=_log)
+        inst = ge_db.install_dicom_dir(
+            qc_dir,
+            log_cb=_log,
+            exam_id=exam_info["exam_id"],
+            expected_series_uid=qc_res["series_uid"],
+        )
         imported.append({"series_number": next_qc, "series_description": "QIBA MSK QC Report", "series_uid": qc_res["series_uid"], "image_count": inst["installed_count"]})
 
         updated = ge_db.list_series(exam_info["exam_id"])

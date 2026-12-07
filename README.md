@@ -2,7 +2,7 @@
 
 A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps suite bringing all **15 MRI processing applications** from [`neurodesk/pride`](https://github.com/neurodesk/pride) onto GE scanners and SignaWorks workstations.
 
-Every app reads DICOM series directly from the GE Image Database (`dbexpress` / `/export/home1/sdc_image_pool`), runs self-contained offline Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and imports Classic MR DICOM results (intensity volumes, label maps, quantitative maps, and optional 512×512 burned-in QC summaries) back into the same Exam in GE `dbexpress`.
+Every app reads DICOM series strictly **read-only** from the GE Image Database (preferring GE's `pathExtract <Ex#> <Se#>` utility and copying inputs into an isolated `/tmp` workspace — never modifying or symlinking into `/export/home1/sdc_image_pool`), runs self-contained offline Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and sends Classic MR DICOM results back into the same Exam via GE's `/export/home1/sdc_image_pool/import/*.sdcopen` hot-folder (`ImageImporter`, with automatic fallback to `dbExpressInstall`; override via `GE_DATAAPPS_IMPORT_MODE=auto|sdcopen|dbexpress`).
 
 ## Included Applications (15 Apps — Parity with `neurodesk/pride`)
 
@@ -35,7 +35,8 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
   ├── ge_dataapps/
   │   ├── toml_lite.py        Zero-dependency TOML parser (compatible with GE's Python 3.6)
   │   ├── manifest.py         Manifest validator, option expander, SHA-256 bundle installer & self-check
-  │   ├── ge_db.py            PostgreSQL dbexpress queries, $SDC_SELECTION_FILE parser, role matcher, dbExpressInstall
+  │   ├── ge_db.py            PostgreSQL dbexpress queries, $SDC_SELECTION_FILE parser, read-only `pathExtract <Ex#> <Se#>`
+  │   │                       lookup, role matcher, and `.sdcopen` hot-folder (`moveDICOM`) / `dbExpressInstall` importer
   │   ├── nifti_dicom.py      Pure-Python/NumPy/SciPy NIfTI-1 reader & GE Classic MR DICOM writer
   │   │                       (source-slices LPS->RAS, nifti-grid, 4D DWI, label-map, quantitative-map, 512x512 QC report)
   │   ├── engines/

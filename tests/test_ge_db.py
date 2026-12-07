@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unit tests for GE pathExtract lookup, read-only copy isolation, and .sdcopen hot-folder import."""
+
+import glob
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from ge_dataapps import ge_db
+
+
+class TestGeDb(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_ge_db_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_parse_pathextract_output_files_and_dirs(self):
+        pool_root = os.path.join(self.tmp, "sdc_image_pool")
+        series_dir = os.path.join(pool_root, "images", "p1", "e1", "s1")
+        os.makedirs(series_dir)
+        f1 = os.path.join(series_dir, "i1.MRDC.1")
+        f2 = os.path.join(series_dir, "i2.MRDC.2")
+        for fp in (f1, f2):
+            with open(fp, "wb") as fh:
+                fh.write(b"DICM")
+
+        # Per-file output matching GE MR31.0 pathExtract stdout
+        stdout_files = (
+            "Using log name = default, logging to /export/home/sdc/nuevo/logfiles/terra.log\n"
+            "SERIES PATH \n"
+            + f2 + "\n"
+            + f1 + "\n"
+            + "/some/other/path/outside_pool.dcm\n"
+        )
+        parsed = ge_db._parse_pathextract_output(stdout_files, pool_root=pool_root)
+        self.assertEqual(parsed, [f2, f1])
+
+        # Directory-line output
+        parsed_dir = ge_db._parse_pathextract_output("SERIES PATH\n" + series_dir + "\n", pool_root=pool_root)
+        self.assertEqual(parsed_dir, [f1, f2])
+
+    def test_get_series_dicom_files_prefers_pathextract(self):
+        pool_dir = os.path.join(self.tmp, "pool_s1")
+        pe_dir = os.path.join(self.tmp, "pe_s1")
+        os.makedirs(pool_dir)
+        os.makedirs(pe_dir)
+        pool_f = os.path.join(pool_dir, "i1.MRDC.1")
+        pe_f1 = os.path.join(pe_dir, "i1.MRDC.2")
+        pe_f2 = os.path.join(pe_dir, "i2.MRDC.1")
+        for fp in (pool_f, pe_f1, pe_f2):
+            with open(fp, "wb") as fh:
+                fh.write(b"DICM")
+
+        series_info = {
+            "patient_id": 1,
+            "exam_id": 1,
+            "image_set_id": 1,
+            "dcm_exam_id": "1",
+            "dcm_series_id": "5",
+            "pool_dir": pool_dir,
+        }
+
+        with mock.patch.object(ge_db, "extract_series_paths_via_pathextract", return_value=[pe_f1, pe_f2]) as mocked:
+            files = ge_db.get_series_dicom_files(series_info)
+            mocked.assert_called_once_with("1", "5")
+            # Sorted numerically by suffix (.1 then .2)
+            self.assertEqual(files, [pe_f2, pe_f1])
+
+        # Fallback to pool_dir when pathExtract returns empty
+        with mock.patch.object(ge_db, "extract_series_paths_via_pathextract", return_value=[]):
+            files = ge_db.get_series_dicom_files(series_info)
+            self.assertEqual(files, [pool_f])
+
+    def test_sdcopen_hot_folder_import_success(self):
+        src_dir = os.path.join(self.tmp, "out_dicoms")
+        import_dir = os.path.join(self.tmp, "import")
+        os.makedirs(src_dir)
+        os.makedirs(import_dir)
+        for i in range(3):
+            with open(os.path.join(src_dir, "IM_{0:04d}.dcm".format(i + 1)), "wb") as fh:
+                fh.write(b"DICM_DATA")
+
+        seen_files = []
+
+        def _fake_image_importer():
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                hits = glob.glob(os.path.join(import_dir, "*.sdcopen"))
+                if hits:
+                    d = hits[0]
+                    seen_files.extend(sorted(os.listdir(d)))
+                    shutil.rmtree(d)
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_fake_image_importer)
+        t.start()
+        try:
+            res = ge_db.install_dicom_dir(
+                src_dir,
+                import_mode="sdcopen",
+                import_dir=import_dir,
+                sdcopen_timeout=5.0,
+            )
+        finally:
+            t.join(timeout=5.0)
+
+        self.assertEqual(res["method"], "sdcopen")
+        self.assertEqual(res["installed_count"], 3)
+        self.assertEqual(seen_files, ["IM_0001.dcm", "IM_0002.dcm", "IM_0003.dcm"])
+        # Source staging dir still intact; import_dir clean
+        self.assertEqual(os.listdir(import_dir), [])
+
+    def test_sdcopen_auto_falls_back_to_dbexpress_and_cleans_up(self):
+        src_dir = os.path.join(self.tmp, "out_dicoms")
+        import_dir = os.path.join(self.tmp, "import")
+        os.makedirs(src_dir)
+        os.makedirs(import_dir)
+        with open(os.path.join(src_dir, "IM_00001.dcm"), "wb") as fh:
+            fh.write(b"DICM_DATA")
+
+        with mock.patch.object(
+            ge_db,
+            "_install_via_dbexpress",
+            return_value={"method": "dbexpress", "installed_count": 1, "output": "ok"},
+        ) as mocked_dbx:
+            res = ge_db.install_dicom_dir(
+                src_dir,
+                import_mode="auto",
+                import_dir=import_dir,
+                sdcopen_timeout=0.3,
+            )
+            mocked_dbx.assert_called_once()
+            self.assertEqual(res["method"], "dbexpress")
+            # Untouched .sdcopen dir must be cleaned up on fallback
+            self.assertEqual(os.listdir(import_dir), [])
+
+    def test_no_symlinks_in_engines(self):
+        engines_dir = os.path.join(REPO_ROOT, "ge_dataapps", "engines")
+        for fn in os.listdir(engines_dir):
+            if fn.endswith(".py"):
+                with open(os.path.join(engines_dir, fn), "r", encoding="utf-8") as fh:
+                    text = fh.read()
+                self.assertNotIn("os.symlink", text, msg="Found os.symlink in " + fn)
+
+
+if __name__ == "__main__":
+    unittest.main()

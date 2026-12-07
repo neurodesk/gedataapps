@@ -33,10 +33,8 @@ STAGE_PROGRESS = [
 
 
 def _link_or_copy(src, dst):
-    try:
-        os.symlink(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
+    """Physically copy source DICOM out of GE's image pool (strict read-only isolation)."""
+    shutil.copy2(src, dst)
 
 
 def _run_dcm2niix(dcm2niix, dicom_dir, out_dir, prefix, log_cb=None):
@@ -297,7 +295,12 @@ def run(
             ge_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(snum))
             suid, _ = _prepare_dicoms_for_ge_db(dcms, ge_dir, ref_ds, snum, desc, _log)
             _prog(0.95, "Importing {0} into GE database...".format(desc))
-            inst = ge_db.install_dicom_dir(ge_dir, log_cb=_log)
+            inst = ge_db.install_dicom_dir(
+                ge_dir,
+                log_cb=_log,
+                exam_id=exam_info["exam_id"],
+                expected_series_uid=suid,
+            )
             imported.append({"series_number": snum, "series_description": desc, "series_uid": suid, "image_count": inst["installed_count"]})
 
         updated = ge_db.list_series(exam_info["exam_id"])

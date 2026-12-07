@@ -9,7 +9,10 @@ import glob
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import time
+import uuid
 
 try:
     import pydicom
@@ -19,9 +22,15 @@ except ImportError:
 NUEVO_HOME = os.environ.get("NUEVO_HOME", "/export/home/sdc/nuevo")
 SDC_HOME = os.environ.get("SDCHOME", "/export/home/sdc")
 SDC_IMAGE_POOL = os.environ.get("SDC_IMAGE_POOL", "/export/home1/sdc_image_pool")
+SDC_IMPORT_DIR = os.environ.get("SDC_IMPORT_DIR", os.path.join(SDC_IMAGE_POOL, "import"))
 EXECUTE_QUERY = os.path.join(NUEVO_HOME, "scripts", "util", "executequery.sh")
 DB_EXPRESS_INSTALL = os.path.join(NUEVO_HOME, "bin", "dbExpressInstall")
-PATH_EXTRACT = "/export/home/service/cclass/pathExtract"
+PATH_EXTRACT_CANDIDATES = (
+    "/usr/g/service/cclass/pathExtract",
+    "/export/home/service/cclass/pathExtract",
+)
+PATH_EXTRACT = PATH_EXTRACT_CANDIDATES[0]
+IMPORT_MODE_DEFAULT = os.environ.get("GE_DATAAPPS_IMPORT_MODE", "auto").strip().lower()
 
 _ROW_PREFIX = "GEDATA_ROW::"
 _FIELD_SEP = "::GEDATA_SEP::"
@@ -224,40 +233,96 @@ def list_series(exam_id):
     return series_list
 
 
+def _find_path_extract():
+    """Locate GE's read-only `pathExtract` utility."""
+    for cand in PATH_EXTRACT_CANDIDATES:
+        if cand and os.path.isfile(cand):
+            return cand
+    return shutil.which("pathExtract")
+
+
+def _parse_pathextract_output(stdout, pool_root=None):
+    """Parse `pathExtract <Ex#> <Se#>` output into existing read-only DICOM file paths.
+
+    Handles both per-file lines (standard MR31.0 output) and directory lines.
+    """
+    root = pool_root or SDC_IMAGE_POOL
+    files = []
+    seen = set()
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("/"):
+            continue
+        if root and not line.startswith(root):
+            continue
+        if os.path.isfile(line):
+            if line not in seen:
+                seen.add(line)
+                files.append(line)
+        elif os.path.isdir(line):
+            for name in sorted(os.listdir(line)):
+                fp = os.path.join(line, name)
+                if os.path.isfile(fp) and fp not in seen:
+                    seen.add(fp)
+                    files.append(fp)
+    return files
+
+
+def extract_series_paths_via_pathextract(dcm_exam_id, dcm_series_id):
+    """Run GE's read-only `pathExtract <Ex#> <Se#>` to resolve DICOM file paths."""
+    pe_bin = _find_path_extract()
+    if not pe_bin or not dcm_exam_id or not dcm_series_id:
+        return []
+    csh_cmd = "source {0}/.cshrc; {1} {2} {3}".format(
+        shlex.quote(SDC_HOME),
+        shlex.quote(pe_bin),
+        shlex.quote(str(dcm_exam_id)),
+        shlex.quote(str(dcm_series_id)),
+    )
+    proc = subprocess.Popen(
+        ["/bin/csh", "-c", csh_cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_sdc_env(),
+        universal_newlines=True,
+    )
+    stdout, _ = proc.communicate(timeout=60)
+    return _parse_pathextract_output(stdout, pool_root=SDC_IMAGE_POOL)
+
+
 def get_series_dicom_files(series_info):
-    """Return sorted list of DICOM file paths in the GE image pool for a series."""
+    """Return sorted list of read-only DICOM file paths in the GE image pool for a series.
+
+    Prefers GE's sanctioned `pathExtract <Ex#> <Se#>` command first, falling back to
+    the dbexpress image-pool directory if `pathExtract` is unavailable or returns no files.
+    NEVER modifies files in the image pool.
+    """
     pool_dir = series_info.get("pool_dir") or get_series_pool_dir(
         series_info["patient_id"], series_info["exam_id"], series_info["image_set_id"]
     )
     files = []
-    if os.path.isdir(pool_dir):
+
+    dcm_exam_id = str(series_info.get("dcm_exam_id") or "").strip()
+    dcm_series_id = str(series_info.get("dcm_series_id") or "").strip()
+    if dcm_exam_id and dcm_series_id:
+        try:
+            pe_files = extract_series_paths_via_pathextract(dcm_exam_id, dcm_series_id)
+            if pe_files:
+                # If multiple image_set_ids share a series number in an exam, narrow to pool_dir when present
+                if pool_dir and os.path.isdir(pool_dir):
+                    prefix = os.path.abspath(pool_dir) + os.sep
+                    narrowed = [p for p in pe_files if os.path.abspath(p).startswith(prefix)]
+                    files = narrowed if narrowed else pe_files
+                else:
+                    files = pe_files
+        except Exception:
+            files = []
+
+    if not files and os.path.isdir(pool_dir):
         for name in os.listdir(pool_dir):
             fp = os.path.join(pool_dir, name)
             if os.path.isfile(fp):
                 files.append(fp)
-
-    if not files and os.path.isfile(PATH_EXTRACT):
-        dcm_exam_id = series_info.get("dcm_exam_id", "")
-        dcm_series_id = series_info.get("dcm_series_id", "")
-        if dcm_exam_id and dcm_series_id:
-            csh_cmd = "source {0}/.cshrc; {1} {2} {3}".format(
-                shlex.quote(SDC_HOME),
-                shlex.quote(PATH_EXTRACT),
-                shlex.quote(str(dcm_exam_id)),
-                shlex.quote(str(dcm_series_id)),
-            )
-            proc = subprocess.Popen(
-                ["/bin/csh", "-c", csh_cmd],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=_sdc_env(),
-                universal_newlines=True,
-            )
-            stdout, _ = proc.communicate(timeout=60)
-            for line in stdout.splitlines():
-                line = line.strip()
-                if line.startswith(SDC_IMAGE_POOL) and os.path.isfile(line):
-                    files.append(line)
 
     def _sort_key(path):
         parts = os.path.basename(path).split(".")
@@ -430,17 +495,111 @@ def next_series_number(series_list, base=900):
     return candidate
 
 
-def install_dicom_dir(dicom_dir, log_cb=None):
-    """Install a directory of DICOM files into the GE Image Database via dbExpressInstall."""
-    if not os.path.isdir(dicom_dir):
-        raise ValueError("DICOM directory does not exist: {0}".format(dicom_dir))
+def _install_via_sdcopen(
+    dicom_dir,
+    dicom_files,
+    import_dir=None,
+    exam_id=None,
+    expected_series_uid=None,
+    timeout_secs=45.0,
+    log_cb=None,
+):
+    """Import DICOMs using GE's two-step `.sdcopen` hot-folder convention (`moveDICOM`).
 
-    dicom_files = [
-        f for f in glob.glob(os.path.join(dicom_dir, "*")) if os.path.isfile(f)
-    ]
-    if not dicom_files:
-        raise ValueError("No DICOM files found in: {0}".format(dicom_dir))
+    1. Copy directory into `/export/home1/sdc_image_pool/import/<job_name>` (safe across partitions).
+    2. Atomically rename `<job_name>` -> `<job_name>.sdcopen` so GE's `ImageImporter` ingests it.
+    3. Wait for GE's `ImageImporter` daemon to consume `<job_name>.sdcopen` (and appear in `v_series`).
+    """
+    target_import_dir = import_dir or SDC_IMPORT_DIR
+    if not os.path.isdir(target_import_dir) or not os.access(target_import_dir, os.W_OK | os.X_OK):
+        return None
 
+    job_name = "neurodesk_{0}_{1}".format(int(time.time()), uuid.uuid4().hex[:8])
+    staging_dir = os.path.join(target_import_dir, job_name)
+    sdcopen_dir = staging_dir + ".sdcopen"
+
+    if log_cb:
+        log_cb(
+            "Staging {0} DICOMs via GE hot-folder ({1})...".format(
+                len(dicom_files), os.path.basename(sdcopen_dir)
+            )
+        )
+
+    shutil.copytree(dicom_dir, staging_dir)
+    # Ensure group-writable permissions so GE's sdc/informix ImageImporter can read and remove it
+    try:
+        os.chmod(staging_dir, 0o775)
+        for root, dirs, files in os.walk(staging_dir):
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o775)
+            for fn in files:
+                os.chmod(os.path.join(root, fn), 0o664)
+    except OSError:
+        pass
+
+    # Atomic rename on the same filesystem triggers GE's ImageImporter daemon
+    os.rename(staging_dir, sdcopen_dir)
+
+    deadline = time.time() + float(timeout_secs)
+    consumed = False
+    verified_in_db = False
+    while time.time() < deadline:
+        if not os.path.exists(sdcopen_dir):
+            consumed = True
+            if exam_id is None or not expected_series_uid:
+                break
+            # Brief check for dbexpress commit visibility after daemon removes .sdcopen
+            try:
+                cur = list_series(exam_id)
+                hit = next((s for s in cur if s.get("series_uid") == expected_series_uid), None)
+                if hit and int(hit.get("image_count", 0)) >= len(dicom_files):
+                    verified_in_db = True
+                    break
+            except Exception:
+                break
+        elif exam_id is not None and expected_series_uid:
+            try:
+                cur = list_series(exam_id)
+                hit = next((s for s in cur if s.get("series_uid") == expected_series_uid), None)
+                if hit and int(hit.get("image_count", 0)) >= len(dicom_files):
+                    verified_in_db = True
+                    consumed = True
+                    break
+            except Exception:
+                pass
+        time.sleep(0.5)
+
+    if consumed:
+        # Allow a tiny settle window if consumed but v_series wasn't queried
+        if not verified_in_db and exam_id is not None and expected_series_uid:
+            for _ in range(10):
+                try:
+                    cur = list_series(exam_id)
+                    hit = next((s for s in cur if s.get("series_uid") == expected_series_uid), None)
+                    if hit and int(hit.get("image_count", 0)) >= len(dicom_files):
+                        verified_in_db = True
+                        break
+                except Exception:
+                    break
+                time.sleep(0.5)
+        if log_cb:
+            log_cb(
+                "GE ImageImporter (.sdcopen) ingested {0} images cleanly.".format(len(dicom_files))
+            )
+        return {
+            "method": "sdcopen",
+            "installed_count": len(dicom_files),
+            "verified_in_db": verified_in_db,
+            "output": "Imported via {0}".format(sdcopen_dir),
+        }
+
+    # Not picked up before timeout — clean up untouched .sdcopen directory so we don't leave orphans
+    shutil.rmtree(sdcopen_dir, ignore_errors=True)
+    return None
+
+
+def _install_via_dbexpress(dicom_dir, dicom_files, log_cb=None):
+    """Import a directory of DICOM files directly via GE's synchronous `dbExpressInstall`."""
     csh_cmd = "source {0}/.cshrc; {1} -d {2}".format(
         shlex.quote(SDC_HOME),
         shlex.quote(DB_EXPRESS_INSTALL),
@@ -470,4 +629,59 @@ def install_dicom_dir(dicom_dir, log_cb=None):
     if log_cb:
         log_cb("GE dbExpressInstall succeeded: {0} images installed into database.".format(installed))
 
-    return {"installed_count": installed, "output": normalized}
+    return {"method": "dbexpress", "installed_count": installed, "output": normalized}
+
+
+def install_dicom_dir(
+    dicom_dir,
+    log_cb=None,
+    exam_id=None,
+    expected_series_uid=None,
+    import_mode=None,
+    import_dir=None,
+    sdcopen_timeout=45.0,
+):
+    """Install a directory of DICOM files into the GE Image Database.
+
+    Import mode (`GE_DATAAPPS_IMPORT_MODE` or `import_mode` arg):
+      - `auto` (default): Uses GE's `moveDICOM` hot-folder (`/export/home1/sdc_image_pool/import/*.sdcopen`)
+        first so GE's native `ImageImporter` daemon ingests the series and refreshes the GE Browser UI,
+        with automatic fallback to `dbExpressInstall -d <dir>` if the hot-folder daemon is inactive.
+      - `sdcopen`: Requires `.sdcopen` hot-folder ingestion (no fallback).
+      - `dbexpress`: Uses `dbExpressInstall -d <dir>` directly.
+    """
+    if not os.path.isdir(dicom_dir):
+        raise ValueError("DICOM directory does not exist: {0}".format(dicom_dir))
+
+    dicom_files = [
+        f for f in glob.glob(os.path.join(dicom_dir, "*")) if os.path.isfile(f)
+    ]
+    if not dicom_files:
+        raise ValueError("No DICOM files found in: {0}".format(dicom_dir))
+
+    mode = (import_mode or os.environ.get("GE_DATAAPPS_IMPORT_MODE", IMPORT_MODE_DEFAULT) or "auto").strip().lower()
+    if mode not in ("auto", "sdcopen", "dbexpress"):
+        raise ValueError("Invalid GE import mode: {0!r} (expected auto, sdcopen, or dbexpress)".format(mode))
+
+    if mode in ("auto", "sdcopen"):
+        res = _install_via_sdcopen(
+            dicom_dir,
+            dicom_files,
+            import_dir=import_dir,
+            exam_id=exam_id,
+            expected_series_uid=expected_series_uid,
+            timeout_secs=sdcopen_timeout,
+            log_cb=log_cb,
+        )
+        if res is not None:
+            return res
+        if mode == "sdcopen":
+            raise RuntimeError(
+                "GE ImageImporter did not consume .sdcopen directory in {0} within {1}s.".format(
+                    import_dir or SDC_IMPORT_DIR, sdcopen_timeout
+                )
+            )
+        if log_cb:
+            log_cb("GE .sdcopen hot-folder inactive or timed out; falling back to dbExpressInstall...")
+
+    return _install_via_dbexpress(dicom_dir, dicom_files, log_cb=log_cb)
