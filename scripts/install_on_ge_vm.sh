@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install the unified Neurodesk GE SIGNAWorks Data Apps suite (all 15 apps from neurodesk/pride)
+# Install the unified Neurodesk GE SIGNAWorks Data Apps suite (15 MRI processing apps)
 # onto the GE SignaWorksSDK MR31.0 VM and register them in GE Nuevo Browser.
 #
 # Usage (as root inside the GE VM):

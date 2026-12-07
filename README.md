@@ -1,10 +1,10 @@
 # Neurodesk GE SIGNAWorks Data Apps
 
-A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps suite bringing all **15 MRI processing applications** from [`neurodesk/pride`](https://github.com/neurodesk/pride) onto GE scanners and SignaWorks workstations.
+A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps suite providing **15 MRI processing applications** directly on GE scanners and SIGNAWorks workstations.
 
-Every app reads DICOM series strictly **read-only** from the GE Image Database (preferring GE's `pathExtract <Ex#> <Se#>` utility and copying inputs into an isolated `/tmp` workspace — never modifying or symlinking into `/export/home1/sdc_image_pool`), runs self-contained offline Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and sends Classic MR DICOM results back into the same Exam via GE's `/export/home1/sdc_image_pool/import/*.sdcopen` hot-folder (`ImageImporter`, with automatic fallback to `dbExpressInstall`; override via `GE_DATAAPPS_IMPORT_MODE=auto|sdcopen|dbexpress`).
+Every app reads DICOM series strictly **read-only** from the GE Image Database (preferring GE's `pathExtract <Ex#> <Se#>` utility and copying inputs into an isolated `/tmp` workspace — never modifying or symlinking into `/export/home1/sdc_image_pool`), runs self-contained local Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and sends Classic MR DICOM results back into the same Exam via GE's `/export/home1/sdc_image_pool/import/*.sdcopen` hot-folder (`ImageImporter`, with automatic fallback to `dbExpressInstall`; override via `GE_DATAAPPS_IMPORT_MODE=auto|sdcopen|dbexpress`).
 
-## Included Applications (15 Apps — Parity with `neurodesk/pride`)
+## Included Applications (15 Apps)
 
 | App ID | GE App Name | Engine / Runtime | Inputs | Outputs | Description |
 |---|---|---|---|---|---|
@@ -51,21 +51,21 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ## Installation on GE SIGNAWorks (MR31.0 / SignaWorksSDK VM)
 
-### Option A: Air-Gapped / Offline Installation (Recommended for Clinical & Research Scanners)
+### Option A: Self-Contained Bundle Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz.sha256
 
-# 2. Extract and run the offline installer (as root, zero internet required)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.0-linux-x64
+# 2. Extract and run the installer (as root)
+tar -xzf neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.1-linux-x64
 sudo ./install.sh
 ```
 
-Installing multiple per-app bundles on the same GE host safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs an offline `--self-check`.
+Installing multiple per-app bundles on the same GE host safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs a `--self-check`.
 
 ### Option B: Developer Source Install (Online GE VM)
 

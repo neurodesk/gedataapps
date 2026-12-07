@@ -12,7 +12,7 @@ instances = "ONE_INST_ONLY"
 [inputs]
 min_series = 2
 max_series = 3
-# Classic MR and multi-frame Enhanced MR Image Storage (per-frame Philips FP decoding + Classic MR output).
+# Classic MR and multi-frame Enhanced MR Image Storage (Classic MR output).
 allow_enhanced_mr = true
 
 [[inputs.roles]]
@@ -26,7 +26,7 @@ id = "mapss_t1rho"
 required = true
 description_hints = ["t1rho", "t1_rho"]
 min_contrasts = 3
-# Explicit timing attribute carrying TSL (ms); confirm on target Philips host via Phase 0 probe.
+# Explicit timing attribute carrying TSL (ms); confirm on target GE host via Neurodesk Probe.
 timing_source = "trigger_time"
 
 [[inputs.roles]]
@@ -34,13 +34,11 @@ id = "mapss_t2"
 required = false
 description_hints = ["t2"]
 min_contrasts = 3
-# Explicit timing attribute carrying T2-prep TE (ms); confirm on target Philips host via Phase 0 probe.
+# Explicit timing attribute carrying T2-prep TE (ms); confirm on target GE host via Neurodesk Probe.
 timing_source = "echo_time"
 
 [self_check]
-# Pure-Rust CPU ONNX inference via tract-onnx (no external segmenter executable or VC++ DLLs);
-# `pride-runner self-check` automatically verifies SHA-256 and runs a 1-slice ONNX smoke forward
-# pass on `dosma-goyal-sagittal-onnx` before touching PrideImportExport_win_cs.exe.
+# CPU ONNX inference; `--self-check qiba-msk` automatically verifies the pinned SHA-256 of `dosma-goyal-sagittal-onnx`.
 min_free_ram_mib = 4096
 
 [[options]]

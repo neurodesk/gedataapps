@@ -7,7 +7,7 @@ Produces:
   <out-dir>/neurodesk-gedataapps-<app>-<tag>-linux-x64.tar.gz.sha256
   <out-dir>/BUNDLE-METADATA-<app>.json
 
-Each tarball is 100% self-contained for air-gapped GE SIGNAWorks scanners and includes:
+Each tarball is 100% self-contained for GE SIGNAWorks workstations and includes:
   - install.sh (offline merge installer + GE Nuevo Browser registration + offline self-check)
   - ge_dataapps/ (zero-pip Python 3.6+ runtime framework)
   - apps/<app>/ (declarative manifest + sidecars)

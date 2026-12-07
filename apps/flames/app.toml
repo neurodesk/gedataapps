@@ -38,7 +38,7 @@ name = "allow_any_series"
 default = "false"
 allowed_values = ["false", "true"]
 expose_in_xml = false
-description = "Set allow_any_series=true in PRIDE command arguments to bypass FLAIR SeriesDescription/ProtocolName hint matching for non-standard site protocol names (override is recorded in DICOM DerivationDescription and job-summary.json)"
+description = "Set allow_any_series=true via --opt to bypass FLAIR SeriesDescription/ProtocolName hint matching for non-standard site protocol names"
 
 [[outputs]]
 id = "lesions"

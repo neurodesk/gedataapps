@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """QIBA MSK quantitative knee cartilage engine (DESS + MAPSS T1rho / T2).
 
-Implements the same pipeline as neurodesk/pride's `qiba-msk`:
+Implements the DOSMA + MAPSS knee cartilage relaxometry pipeline:
   1. Loads DESS (2-echo RSS) and multi-echo MAPSS T1rho (and optional MAPSS T2) from GE DB.
   2. Segments knee cartilage compartments (PC/FC/MTC/LTC, labels 1..4) using pinned
      DOSMA `goyal_sagittal.onnx` (via Python onnxruntime or bundled Node onnxruntime-node).

@@ -70,7 +70,7 @@ def _resolve_exam_and_roles(manifest, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="run_ge_dataapp",
-        description="Unified Neurodesk GE SIGNAWorks Data Apps (15 apps from neurodesk/pride).",
+        description="Unified Neurodesk GE SIGNAWorks Data Apps (15 MRI processing apps).",
     )
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     parser.add_argument("--app", default=None, help="App ID (e.g., qsmxt, n4, degibbs, brain-extraction, synthseg, probe, ...).")
