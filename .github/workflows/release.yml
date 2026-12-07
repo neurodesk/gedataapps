@@ -10,11 +10,6 @@ on:
         description: 'Release tag to publish (e.g. v0.1.0); leave empty to build and verify without publishing'
         required: false
         default: ''
-      upload_artifacts:
-        description: 'Upload verified dry-run tarballs as workflow artifacts (ignored when publishing a tag, which always uploads)'
-        type: boolean
-        required: false
-        default: false
       apps:
         description: 'Dry-run only: comma-separated app IDs to build and verify (empty = all 15); refused when publishing a tag'
         required: false
@@ -122,9 +117,45 @@ jobs:
           python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py tests/*.py
           python3 -m unittest discover -s tests -v
 
-  build-and-verify:
+  prepare-draft-release:
     needs: [resolve-target, verify-source]
+    if: needs.resolve-target.outputs.publish_tag != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Create draft GitHub Release (refuses to overwrite published release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-target.outputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
+            echo "Published GitHub Release $TAG already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Deleting previous unpublished draft release for $TAG..."
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$TAG" \
+            --draft \
+            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Neurodesk GE Data Apps $TAG" \
+            --notes "Building and verifying 15 offline linux-x64 bundles..."
+
+  build-and-verify:
+    needs: [resolve-target, verify-source, prepare-draft-release]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -146,17 +177,30 @@ jobs:
             --tag "${{ needs.resolve-target.outputs.bundle_tag }}" \
             --out-dir dist/release
 
-      - name: Upload verified bundle artifact (${{ matrix.app }})
-        if: needs.resolve-target.outputs.publish_tag != '' || inputs.upload_artifacts == true
-        uses: actions/upload-artifact@v4
-        with:
-          name: bundle-${{ matrix.app }}
-          path: dist/release/*
-          if-no-files-found: error
-          retention-days: 1
+      - name: Upload verified bundle directly to draft GitHub Release (${{ matrix.app }})
+        if: needs.resolve-target.outputs.publish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-target.outputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if gh release upload "$TAG" \
+              dist/release/*.tar.gz \
+              dist/release/*.tar.gz.sha256 \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"; then
+              echo "Uploaded verified assets for ${{ matrix.app }} to draft release $TAG."
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
+          echo "Failed to upload release assets for ${{ matrix.app }} after 4 attempts" >&2
+          exit 1
 
   publish-release:
-    needs: [resolve-target, verify-source, build-and-verify]
+    needs: [resolve-target, verify-source, prepare-draft-release, build-and-verify]
     if: needs.resolve-target.outputs.publish_tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -167,26 +211,23 @@ jobs:
           ref: ${{ needs.resolve-target.outputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Download all 15 verified offline bundles
-        uses: actions/download-artifact@v4
-        with:
-          pattern: bundle-*
-          path: release-bundles
-          merge-multiple: true
-
-      - name: Verify commit SHAs, all 15 apps, SHA-256 sidecars, and publish GitHub Release
+      - name: Verify all 30 release assets on draft & publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_TAG: ${{ needs.resolve-target.outputs.publish_tag }}
+          TAG: ${{ needs.resolve-target.outputs.publish_tag }}
         run: |
           set -euo pipefail
-          TAG="${PUBLISH_TAG}"
-          TAG_SHA="$(git rev-parse HEAD)"
+          ASSETS_JSON="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
 
-          python3 - "${TAG}" "${TAG_SHA}" << 'PY'
+          python3 - "$TAG" "$ASSETS_JSON" << 'PY'
           import json, os, sys
+          sys.path.insert(0, os.getcwd())
+          from ge_dataapps import manifest as mmod
 
-          tag, expected_sha = sys.argv[1], sys.argv[2]
+          tag = sys.argv[1]
+          data = json.loads(sys.argv[2])
+          by_name = {a["name"]: int(a["size"]) for a in data.get("assets", [])}
+
           expected_apps = [
               "bison", "brain-extraction", "brainchop", "degibbs", "dwidenoise",
               "flames", "musclemap", "n4", "probe", "qiba-msk", "qsmxt",
@@ -194,27 +235,20 @@ jobs:
           ]
           rows = []
           for app in expected_apps:
-              mp = os.path.join("release-bundles", f"BUNDLE-METADATA-{app}.json")
-              if not os.path.isfile(mp):
-                  raise SystemExit(f"Missing metadata for app '{app}': {mp}")
-              with open(mp, "r", encoding="utf-8") as fh:
-                  meta = json.load(fh)
-              if meta.get("release_tag") != tag or meta.get("commit_sha") != expected_sha:
-                  raise SystemExit(
-                      f"Metadata mismatch for {app}: tag={meta.get('release_tag')} sha={meta.get('commit_sha')} "
-                      f"(expected tag={tag} sha={expected_sha})"
-                  )
-              tar_path = os.path.join("release-bundles", meta["archive_name"])
-              sha_path = tar_path + ".sha256"
-              if not os.path.isfile(tar_path) or not os.path.isfile(sha_path):
-                  raise SystemExit(f"Missing release asset or sha256 sidecar for {app}")
-              size_mib = meta["archive_size_bytes"] / (1024.0 * 1024.0)
-              rows.append((app, meta["ge_app_name"], meta["description"], meta["archive_name"], size_mib))
+              m = mmod.load_manifest(app)
+              tar_name = f"neurodesk-gedataapps-{app}-{tag}-linux-x64.tar.gz"
+              sha_name = tar_name + ".sha256"
+              if tar_name not in by_name or sha_name not in by_name:
+                  raise SystemExit(f"Missing expected release asset(s) for '{app}': {tar_name} / {sha_name}")
+              if by_name[tar_name] <= 0 or by_name[sha_name] <= 0:
+                  raise SystemExit(f"Empty release asset for '{app}'")
+              size_mib = by_name[tar_name] / (1024.0 * 1024.0)
+              rows.append((app, m["ge"]["app_name"], m["ge"]["description"], tar_name, size_mib))
 
           lines = [
               f"## Neurodesk GE SIGNAWorks Data Apps {tag}",
               "",
-              "Self-contained offline `linux-x64.tar.gz` bundles (plus `.sha256` checksums) for all **15 MRI processing applications**, ready for air-gapped GE SIGNAWorks (MR31.0 / Nuevo) workstations with **zero internet access**.",
+              "Self-contained offline `linux-x64.tar.gz` bundles (plus `.sha256` checksums) for all **15 MRI processing applications** from [`neurodesk/pride`](https://github.com/neurodesk/pride), ready for air-gapped GE SIGNAWorks (MR31.0 / Nuevo) workstations with **zero internet access**.",
               "",
               "### Offline Installation on an Air-Gapped GE Scanner / Workstation",
               "```bash",
@@ -238,20 +272,11 @@ jobs:
 
           with open("release-notes.md", "w", encoding="utf-8", newline="\n") as fh:
               fh.write("\n".join(lines) + "\n")
-          print(f"Verified metadata for all {len(rows)} apps (tag={tag}, sha={expected_sha[:12]}).")
+          print(f"Verified all {len(rows) * 2} release assets (15 tarballs + 15 sha256 sidecars) on draft {tag}.")
           PY
 
-          (cd release-bundles && sha256sum -c ./*.sha256)
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "GitHub Release $TAG already exists; refusing to overwrite published release assets" >&2
-            exit 1
-          fi
-
-          gh release create "$TAG" \
-            release-bundles/*.tar.gz \
-            release-bundles/*.tar.gz.sha256 \
-            --verify-tag \
+          gh release edit "$TAG" \
+            --draft=false \
             --repo "$GITHUB_REPOSITORY" \
             --title "Neurodesk GE Data Apps $TAG" \
             --notes-file release-notes.md
