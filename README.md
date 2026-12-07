@@ -122,7 +122,7 @@ Installing multiple per-app bundles on the same GE host safely merges each app i
 python3 -m unittest discover -s tests -v
 ```
 
-## Verification Screenshots (GE SignaWorksSDK MR31.0 VM)
+## Example Screenshots (GE SignaWorksSDK MR31.0 VM)
 
 ### 1. GE SIGNAWorks Browser — Imported Dataset, QSM Result & Registered Data Apps
 ![GE SIGNAWorks Browser](screenshots/01_ge_browser_data_apps.png)
