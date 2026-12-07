@@ -1,50 +1,142 @@
 #!/bin/bash
-# Install and register the QSMxT GE SIGNAWorks Data App on the GE VM.
-# Run as root inside SignaWorksSDK-MR31.0.
+# Install the unified Neurodesk GE SIGNAWorks Data Apps suite (all 15 apps from neurodesk/pride)
+# onto the GE SignaWorksSDK MR31.0 VM and register them in GE Nuevo Browser.
+#
+# Usage (as root inside the GE VM):
+#   ./install_on_ge_vm.sh [SRC_DIR] [--install-bundles app1,app2|all] [--register-all]
 set -euo pipefail
 
-SRC_DIR="${1:-/media/sf_workspace/gedataapps}"
-INSTALL_DIR="/opt/gehc/mr_qsmxt_dataapp"
-APP_NAME="QSMxT"
-APP_DESC="Quantitative Susceptibility Mapping (QSMxT)"
-LAUNCHER="${INSTALL_DIR}/run_qsmxt_dataapp"
+SRC_DIR="/media/sf_workspace/gedataapps"
+BUNDLES_TO_INSTALL=""
+REGISTER_ALL=0
 
-echo "Installing QSMxT Data App from ${SRC_DIR} to ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}"
-rm -rf "${INSTALL_DIR}/qsmxt_dataapp"
-cp -r "${SRC_DIR}/qsmxt_dataapp" "${INSTALL_DIR}/"
-cp "${SRC_DIR}/run_qsmxt_dataapp" "${LAUNCHER}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-bundles)
+      BUNDLES_TO_INSTALL="$2"
+      shift 2
+      ;;
+    --register-all)
+      REGISTER_ALL=1
+      shift
+      ;;
+    *)
+      SRC_DIR="$1"
+      shift
+      ;;
+  esac
+done
 
-# Normalize line endings in case source came from Windows shared folder
-sed -i 's/\r$//' "${LAUNCHER}"
-find "${INSTALL_DIR}/qsmxt_dataapp" -name '*.py' -exec sed -i 's/\r$//' {} +
+INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
+LAUNCHER="${INSTALL_DIR}/run_ge_dataapp"
 
-chmod 755 "${LAUNCHER}"
+echo "Installing Neurodesk GE Data Apps suite from ${SRC_DIR} to ${INSTALL_DIR}..."
+mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin"
+rm -rf "${INSTALL_DIR}/ge_dataapps" "${INSTALL_DIR}/apps"
+cp -r "${SRC_DIR}/ge_dataapps" "${INSTALL_DIR}/"
+cp -r "${SRC_DIR}/apps" "${INSTALL_DIR}/"
+cp "${SRC_DIR}/run_ge_dataapp" "${LAUNCHER}"
+cp "${SRC_DIR}/run_qsmxt_dataapp" "${INSTALL_DIR}/run_qsmxt_dataapp"
+
+# Normalize CRLF -> LF in case files came from Windows shared folder
+sed -i 's/\r$//' "${LAUNCHER}" "${INSTALL_DIR}/run_qsmxt_dataapp"
+find "${INSTALL_DIR}/ge_dataapps" -name '*.py' -exec sed -i 's/\r$//' {} +
+find "${INSTALL_DIR}/apps" -name '*.toml' -exec sed -i 's/\r$//' {} +
+
+# Generate clean argument-free wrapper scripts in ${INSTALL_DIR}/bin/ for GE Nuevo addApp2System --verify
+python3 - << PY
+import os, stat, sys
+sys.path.insert(0, "${INSTALL_DIR}")
+from ge_dataapps import manifest as mmod
+bin_dir = "${INSTALL_DIR}/bin"
+for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
+    aid = m["id"]
+    wrapper = os.path.join(bin_dir, "run_" + aid.replace("-", "_"))
+    with open(wrapper, "w", newline="\n") as fh:
+        fh.write("#!/bin/bash\n")
+        fh.write('exec "${INSTALL_DIR}/run_ge_dataapp" --app ' + aid + ' "$@"\n')
+    os.chmod(wrapper, 0o755)
+PY
+
+chmod 755 "${LAUNCHER}" "${INSTALL_DIR}/run_qsmxt_dataapp"
 chown -R sdc:informix "${INSTALL_DIR}"
 
-echo "Registering '${APP_NAME}' in GE Nuevo Browser Data Apps..."
-# 1. Register in Nuevo Applications.xml (mode=FLOAT -> Data App, selection=SELECTED -> writes $SDC_SELECTION_FILE)
-sudo -u sdc env \
-  HOME=/export/home/sdc \
-  NUEVO_HOME=/export/home/sdc/nuevo \
-  /export/home/sdc/nuevo/scripts/install/addApp2System \
-    --description="${APP_DESC}" \
-    --instances=ONE_INST_ONLY \
-    --mode=FLOAT \
-    --selection=SELECTED \
-    --verify \
-    "${APP_NAME}" \
-    "${LAUNCHER}"
+# Keep legacy /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp pointing at the unified launcher
+mkdir -p /opt/gehc/mr_qsmxt_dataapp
+cp "${INSTALL_DIR}/run_qsmxt_dataapp" /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
+chmod 755 /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
+chown -R sdc:informix /opt/gehc/mr_qsmxt_dataapp
 
-# 2. Register in legacy SdCApplications if not already present
-if [ -x /export/home/sdc/scripts/add_application ]; then
-  sudo -u sdc env \
-    HOME=/export/home/sdc \
-    SDC_APP_FILE=/export/home/sdc/Prefs/SdCApplications \
-    /export/home/sdc/scripts/add_application \
-      "${APP_NAME}" \
-      "${LAUNCHER}" \
-      1 1 "${APP_DESC}" || true
+# Optionally download & SHA-256 verify Linux x64 bundles for selected apps
+if [ -n "${BUNDLES_TO_INSTALL}" ]; then
+  echo "Installing Linux x64 app bundles: ${BUNDLES_TO_INSTALL}..."
+  sudo -u sdc "${LAUNCHER}" --install-bundle "${BUNDLES_TO_INSTALL}"
 fi
 
-echo "Done! '${APP_NAME}' is installed at ${INSTALL_DIR} and registered in GE Data Apps."
+register_ge_app() {
+  local name="$1"
+  local exe="$2"
+  local desc="$3"
+  sudo -u sdc env \
+    HOME=/export/home/sdc \
+    NUEVO_HOME=/export/home/sdc/nuevo \
+    /export/home/sdc/nuevo/scripts/install/addApp2System \
+      --description="${desc}" \
+      --instances=ONE_INST_ONLY \
+      --mode=FLOAT \
+      --selection=SELECTED \
+      --verify \
+      "${name}" \
+      "${exe}"
+  if [ -x /export/home/sdc/scripts/add_application ]; then
+    sudo -u sdc env \
+      HOME=/export/home/sdc \
+      SDC_APP_FILE=/export/home/sdc/Prefs/SdCApplications \
+      /export/home/sdc/scripts/add_application \
+        "${name}" \
+        "${exe}" \
+        1 1 "${desc}" || true
+  fi
+}
+
+echo "Registering unified 'Neurodesk Apps' and individual Data Apps in GE Nuevo Browser..."
+register_ge_app "Neurodesk Apps" "${LAUNCHER}" "Neurodesk MRI Processing Suite (15 Apps)"
+register_ge_app "QSMxT" "${INSTALL_DIR}/bin/run_qsmxt" "Quantitative Susceptibility Mapping (QSMxT)"
+
+# Register every app whose bundle is installed (or all 15 if --register-all)
+python3 - << PY
+import os, subprocess, sys
+sys.path.insert(0, "${INSTALL_DIR}")
+from ge_dataapps import manifest as mmod
+
+register_all = bool(${REGISTER_ALL})
+for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
+    aid = m["id"]
+    if aid == "qsmxt":
+        continue
+    ready = (aid == "probe")
+    if "webapp" in m:
+        ready = mmod.find_asset_path(m, m["webapp"]["cli_asset_id"], bundles_dir="${INSTALL_DIR}/bundles") is not None
+    elif aid == "qiba-msk":
+        ready = mmod.find_asset_path(m, "dosma-goyal-sagittal-onnx", bundles_dir="${INSTALL_DIR}/bundles") is not None
+    if register_all or ready:
+        name = m["ge"]["app_name"]
+        desc = m["ge"]["description"]
+        exe = os.path.join("${INSTALL_DIR}/bin", "run_" + aid.replace("-", "_"))
+        print("Registering GE Data App: %s (%s) -> %s" % (name, aid, exe))
+        subprocess.check_call([
+            "sudo", "-u", "sdc", "env",
+            "HOME=/export/home/sdc",
+            "NUEVO_HOME=/export/home/sdc/nuevo",
+            "/export/home/sdc/nuevo/scripts/install/addApp2System",
+            "--description=" + desc,
+            "--instances=ONE_INST_ONLY",
+            "--mode=FLOAT",
+            "--selection=SELECTED",
+            "--verify",
+            name,
+            exe,
+        ])
+PY
+
+echo "Done! Neurodesk GE Data Apps suite installed at ${INSTALL_DIR}."

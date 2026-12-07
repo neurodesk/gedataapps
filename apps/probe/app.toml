@@ -1,0 +1,22 @@
+id = "probe"
+version = "0.1.0"
+runtime_tier = "native-cli"
+
+[ge]
+app_name = "Neurodesk Probe"
+description = "De-identified GE DICOM tag & geometry inspector"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 16
+allow_enhanced_mr = true
+
+[self_check]
+min_free_ram_mib = 512
+
+[packaging]
+disallow_native_libs = false
+required_notices = []

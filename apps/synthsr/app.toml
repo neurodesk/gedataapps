@@ -1,0 +1,70 @@
+id = "synthsr"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[ge]
+app_name = "SynthSR"
+description = "1 mm isotropic synthetic T1w super-resolution"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "mr_brain"
+required = true
+min_contrasts = 1
+
+[self_check]
+command = "synthsr/synthsr"
+args = ["--self-check"]
+min_free_ram_mib = 12288
+
+[[outputs]]
+id = "synthetic_t1w"
+series_description = "SynthSR 1mm synthetic T1w"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "synthsr-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_file}", "--device", "cpu"]
+grid_mode = "nifti-grid"
+grid_check = "resample-1mm"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SYNTHETIC"
+derivation_description = "Derived from SynthSR 1mm isotropic synthetic T1w (research only; synthetic image may alter or fill lesions)"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+archive_layout = "flat"
+
+[webapp.output]
+kind = "file"
+filename = "input_synthsr.nii.gz"
+
+[packaging]
+allowed_native_subtree = "synthsr"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "synthsr/LICENSE",
+  "synthsr/NOTICE",
+  "synthsr/THIRD_PARTY_NOTICES.md",
+]
+
+[[assets]]
+id = "synthsr-cli"
+relative_path = "synthsr/synthsr"
+archive_sha256 = "0d4288ce5287000ca09fa5f5b07ccf5ffc09e4c9339ea38d9d46cc833d646aa7"
+source_url = "https://github.com/neurodesk/webapps/releases/download/synthsr-v0.6.20261119/synthsr-0.6.20261119-linux-x64.tar.gz"
+license = "Apache-2.0 (see synthsr/LICENSE, synthsr/NOTICE, and synthsr/THIRD_PARTY_NOTICES.md)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "2916a7bc64511eb20fb976a994799183cc1bfdd03395bf5d8edef54a58dee06f"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260724/dcm2niix_lnx.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

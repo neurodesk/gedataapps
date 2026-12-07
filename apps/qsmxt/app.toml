@@ -1,0 +1,89 @@
+id = "qsmxt"
+version = "0.1.0"
+runtime_tier = "native-cli"
+
+[ge]
+app_name = "QSMxT"
+description = "Quantitative Susceptibility Mapping (Magnitude + Phase)"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 2
+max_series = 2
+allow_enhanced_mr = false
+
+[[inputs.roles]]
+id = "magnitude"
+required = true
+description_hints = ["mag", "qsm", "swan", "gre", "t2star"]
+min_contrasts = 1
+
+[[inputs.roles]]
+id = "phase"
+required = true
+description_hints = ["phase", "phs", "qsm", "swan", "gre"]
+min_contrasts = 1
+
+[self_check]
+command = "qsmxt"
+args = ["--version"]
+min_free_ram_mib = 4096
+
+[[options]]
+name = "pipeline"
+default = "qsmxt-defaults"
+allowed_values = ["qsmxt-defaults", "medi-toolbox", "sti-suite-ilsqr", "sti-suite-star", "qsmart"]
+expose_in_xml = true
+description = "QSMxT reconstruction pipeline preset"
+
+[[options]]
+name = "qsm_algorithm"
+default = "rts"
+allowed_values = ["rts", "ilsqr", "tv", "tkd", "star", "medi", "tgv", "default"]
+expose_in_xml = true
+description = "QSM dipole inversion algorithm (rts = fast recommended default)"
+
+[[options]]
+name = "fft_padding"
+default = "true"
+allowed_values = ["true", "false"]
+expose_in_xml = false
+description = "Pad volumes to FFT-friendly sizes for faster CPU reconstruction"
+
+[[options]]
+name = "export_swi"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Also export Susceptibility-Weighted Imaging (SWI) series"
+
+[[outputs]]
+id = "chimap"
+series_description = "QSM susceptibility map"
+encoding = "quantitative-map"
+ucum_unit = "10*-6"
+
+[packaging]
+required_notices = ["qsmxt.LICENSE", "dcm2niix.LICENSE"]
+
+[[assets]]
+id = "qsmxt"
+relative_path = "qsmxt"
+archive_sha256 = "da41bbe51ceb8146c1280dff271a39444923b05ae29cb0ce91e753d0fa029558"
+source_url = "https://github.com/QSMxT/QSMxT/releases/download/v13.0.0/qsmxt-v13.0.0-x86_64-unknown-linux-musl.tar.gz"
+license = "GPL-3.0-only (QSMxT / QSM.rs)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "da41bbe51ceb8146c1280dff271a39444923b05ae29cb0ce91e753d0fa029558"
+source_url = "https://github.com/QSMxT/QSMxT/releases/download/v13.0.0/qsmxt-v13.0.0-x86_64-unknown-linux-musl.tar.gz"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"
+
+[[assets]]
+id = "pipeline-config"
+relative_path = "pipeline-default.toml"
+file_sha256 = "9553c9ffe75fe772887fa8554cbe30122ad0a03f629d73259c51bcecf8e8cec7"
+license = "Apache-2.0 (see neurodesk-pride.LICENSE)"

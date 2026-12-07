@@ -1,17 +1,11 @@
 #!/bin/bash
-#------------------------------------------------------------------------------------
-# GE SIGNAWorks Data App launcher for QSMxT (Quantitative Susceptibility Mapping)
-# Registered in Nuevo Browser (/export/home/sdc/nuevo/resources/browser/Applications.xml)
-#------------------------------------------------------------------------------------
-
+# Backwards-compatible QSMxT GE Data App launcher (delegates to unified run_ge_dataapp)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
+if [ -x "${SCRIPT_DIR}/run_ge_dataapp" ]; then
+    exec "${SCRIPT_DIR}/run_ge_dataapp" --app qsmxt "$@"
+fi
+if [ -x "/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp" ]; then
+    exec "/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp" --app qsmxt "$@"
+fi
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-export PATH="/usr/local/bin:/export/home/sdc/.qsmxt/bin:/export/home/sdc/nuevo/scripts/util:/export/home/sdc/nuevo/bin:${PATH}"
-export NUEVO_HOME="${NUEVO_HOME:-/export/home/sdc/nuevo}"
-export SDCHOME="${SDCHOME:-/export/home/sdc}"
-export SDCUSER="${SDCUSER:-sdc}"
-export SDC_IMAGE_POOL="${SDC_IMAGE_POOL:-/export/home1/sdc_image_pool}"
-export SdC_IMAGE_POOL="${SdC_IMAGE_POOL:-/export/home1/sdc_image_pool}"
-
-exec /usr/bin/python3 -m qsmxt_dataapp.cli "$@"
+exec /usr/bin/python3 -m ge_dataapps.cli --app qsmxt "$@"

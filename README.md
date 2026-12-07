@@ -1,63 +1,114 @@
-# QSMxT GE SIGNAWorks Data App
+# Neurodesk GE SIGNAWorks Data Apps
 
-A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data App that reads Magnitude and Phase MRI series directly from the GE Image Database (`dbexpress` / `/export/home1/sdc_image_pool`), reconstructs Quantitative Susceptibility Mapping (QSM) using **QSMxT**, and imports the resulting QSM DICOM series back into the same Exam in the GE database.
+A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps suite bringing all **15 MRI processing applications** from [`neurodesk/pride`](https://github.com/neurodesk/pride) onto GE scanners and SignaWorks workstations.
+
+Every app reads DICOM series directly from the GE Image Database (`dbexpress` / `/export/home1/sdc_image_pool`), runs self-contained offline Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and imports Classic MR DICOM results (intensity volumes, label maps, quantitative maps, and optional 512×512 burned-in QC summaries) back into the same Exam in GE `dbexpress`.
+
+## Included Applications (15 Apps — Parity with `neurodesk/pride`)
+
+| App ID | GE App Name | Engine / Runtime | Inputs | Outputs | Description |
+|---|---|---|---|---|---|
+| `bison` | **BISON** | `webapp` (ONNX + WASM) | T1w (+ optional FLAIR) | Tissue Labels, Brain Mask, QC Summary | Brain tissue & WMH segmentation (T1w 8-class / T1w+FLAIR 9-class) |
+| `brain-extraction` | **BrainExtraction** | `webapp` (ONNX / WASM) | Any 3D MR | Brain Volume, Brain Mask | Skull stripping (`synthstrip`, `bet`, `mindgrab`) |
+| `brainchop` | **Brainchop** | `webapp` (WASM) | Any 3D T1w MR | Brainchop Parcellation | Brain tissue & 104-region parcellation |
+| `degibbs` | **Degibbs** | `webapp` (WASM) | Any 3D MR | Gibbs-Corrected Volume | Gibbs ringing removal (MRtrix3 `mrdegibbs` WASM) |
+| `dwidenoise` | **DWIDenoise** | `webapp` (WASM) | 4D DWI | Denoised 4D DWI | 4D diffusion MRI denoising (DIPY Patch2Self WASM) |
+| `flames` | **FLAMeS** | `webapp` (ONNX) | 3D FLAIR | Lesion Mask | White-matter lesion segmentation from FLAIR |
+| `musclemap` | **MuscleMap** | `webapp` (ONNX) | Body / Limb MR | Muscle Labels | Whole-body & regional MRI muscle segmentation |
+| `n4` | **N4** | `webapp` (WASM) | Any 3D MR | Bias-Corrected Volume | N4ITK MRI bias field inhomogeneity correction (WASM) |
+| `probe` | **Neurodesk Probe** | `probe` (Pure Python) | Exam / Series | De-identified JSON report | GE DICOM header, geometry, and private-tag inspector |
+| `qiba-msk` | **QIBA MSK** | `qiba-msk` (DOSMA ONNX) | DESS + MAPSS T1rho (+ T2) | Cartilage Labels, T1rho/T2 Maps, QC Report | Knee cartilage segmentation & MAPSS T1rho/T2 relaxometry |
+| `qsmxt` | **QSMxT** | `qsmxt` (Native CLI) | Magnitude + Phase GRE | QSM Susceptibility Map (ppb) | Quantitative Susceptibility Mapping (`rts`, `ilsqr`, `tv`, `tkd`, `star`, `medi`, `tgv`) |
+| `synthseg` | **SynthSeg** | `webapp` (ONNX) | Any 3D Brain MR | SynthSeg Labels | Whole-brain MRI segmentation (SynthSeg 2.0) |
+| `synthsr` | **SynthSR** | `webapp` (ONNX) | Any Brain MR | 1mm Isotropic T1w (`nifti-grid`) | 1 mm isotropic synthetic T1w super-resolution |
+| `totalsegmentator` | **TotalSegmentator** | `webapp` (ONNX) | Body / Brain MR | MR Structures Labels | Whole-body & abdominal MRI segmentation |
+| `tumour-report` | **TumourReport** | `webapp` (ONNX) | Brain MR | Tumour Mask, Brain Mask, QC Summary | Neuro-oncology tumour & brain segmentation + QC report |
 
 ## Architecture
 
 ```
-GE Nuevo Browser (Data Apps -> "QSMxT")
+GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
   │  writes $SDC_SELECTION_FILE
   ▼
-/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-  ├── ge_db.py        Queries PostgreSQL dbexpress (v_exam, v_series), parses
-  │                   $SDC_SELECTION_FILE, resolves /export/home1/sdc_image_pool
-  │                   DICOM paths (with pathExtract fallback), and imports DICOMs
-  │                   via GE's dbExpressInstall.
-  ├── qsmxt_runner.py Converts Magnitude & Phase DICOMs to BIDS via dcm2niix,
-  │                   runs `qsmxt run --export-dicom --source-dicom`, normalizes
-  │                   exported DICOM headers for GE Study/Patient continuity, and
-  │                   imports the QSM series back into dbexpress.
-  ├── gui.py          Native GTK3 Data App window (Exam/Series browser, auto-matched
-  │                   Magnitude & Phase pickers, pipeline options, live progress & log).
-  └── cli.py          Unified GUI + headless CLI entrypoint (`--cli`, `--list-db`).
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp [--app <id>]
+  ├── apps/<id>/app.toml      Declarative manifest (inputs, options, outputs, pinned Linux x64 SHA-256 assets)
+  ├── ge_dataapps/
+  │   ├── toml_lite.py        Zero-dependency TOML parser (compatible with GE's Python 3.6)
+  │   ├── manifest.py         Manifest validator, option expander, SHA-256 bundle installer & self-check
+  │   ├── ge_db.py            PostgreSQL dbexpress queries, $SDC_SELECTION_FILE parser, role matcher, dbExpressInstall
+  │   ├── nifti_dicom.py      Pure-Python/NumPy/SciPy NIfTI-1 reader & GE Classic MR DICOM writer
+  │   │                       (source-slices LPS->RAS, nifti-grid, 4D DWI, label-map, quantitative-map, 512x512 QC report)
+  │   ├── engines/
+  │   │   ├── webapp_nifti.py Universal engine driving all 12 neurodesk/webapps Linux x64 CLIs from app.toml
+  │   │   ├── qsmxt.py        QSMxT BIDS/dcm2niix + clinical 12-bit ppb windowing (W=300, L=0)
+  │   │   ├── qiba_msk.py     DOSMA goyal_sagittal.onnx knee cartilage segmentation + MAPSS T1rho/T2 fitting
+  │   │   └── probe.py        De-identified GE DICOM tag & geometry inspector
+  │   ├── gui.py              Native GTK3 Data App suite UI (dynamic role pickers, option dropdowns, bundle installer)
+  │   └── cli.py              Unified GUI + headless CLI (`--app`, `--list-apps`, `--install-bundle`, `--self-check`, `--cli`)
+  └── run_qsmxt_dataapp       Backwards-compatible QSMxT launcher shim
 ```
 
-## Components
+## Installation on GE SIGNAWorks (MR31.0 / SignaWorksSDK VM)
 
-- [run_qsmxt_dataapp](run_qsmxt_dataapp): GE Data App launcher script registered in Nuevo `Applications.xml` and `SdCApplications`.
-- [qsmxt_dataapp/ge_db.py](qsmxt_dataapp/ge_db.py): GE `dbexpress` query, selection-file parser, auto Magnitude/Phase classifier, and `dbExpressInstall` importer.
-- [qsmxt_dataapp/qsmxt_runner.py](qsmxt_dataapp/qsmxt_runner.py): End-to-end `dcm2niix` → BIDS → `qsmxt run --export-dicom` → GE DICOM header normalization → `dbExpressInstall` pipeline.
-- [qsmxt_dataapp/gui.py](qsmxt_dataapp/gui.py): GTK3 clinical Data App UI.
-- [qsmxt_dataapp/cli.py](qsmxt_dataapp/cli.py): CLI/GUI router.
-- [scripts/download_and_import_example.sh](scripts/download_and_import_example.sh): Downloads the official QSMxT example DICOM dataset (`osf.io/ru43c`, `GRE_2subj_1mm_TE20ms/sub1`) and imports Magnitude + Phase into GE `dbexpress`.
-- [scripts/install_on_ge_vm.sh](scripts/install_on_ge_vm.sh): Installs the Data App to `/opt/gehc/mr_qsmxt_dataapp` and registers `QSMxT` in GE Nuevo Browser.
+```bash
+# As root inside the GE VM (sync repo to /media/sf_workspace/gedataapps first):
+/media/sf_workspace/gedataapps/scripts/install_on_ge_vm.sh \
+  /media/sf_workspace/gedataapps \
+  --install-bundles n4,degibbs,brain-extraction \
+  --register-all
+```
+
+- Installs the suite to `/opt/gehc/mr_neurodesk_dataapps` (and keeps legacy `/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp` working).
+- Generates clean per-app launchers in `/opt/gehc/mr_neurodesk_dataapps/bin/run_<app>` and registers **Neurodesk Apps** plus individual apps in GE Nuevo `Applications.xml` and `SdCApplications`.
+- Bundles are downloaded on demand and verified against pinned SHA-256 digests (`bundles/` is gitignored).
 
 ## Usage on the GE VM
 
 ### From the GE Browser (GUI)
 1. Select an Exam or Series in the GE Patient Browser.
-2. Open **Data Apps** and launch **QSMxT**.
-3. Confirm the auto-selected **Magnitude** and **Phase** series and click **Run QSMxT & Import Result to GE Database**.
-4. Once finished, refresh/view the Exam in the GE Browser to see the new `QSMxT QSM (...)` series.
+2. Open **Data Apps** and launch **Neurodesk Apps** (for the 15-app suite picker) or any individually registered app (e.g. **QSMxT**, **N4 Bias Correction**, **Brain Extraction**).
+3. Confirm the auto-matched input series and options (click **Install Bundle** if a bundle has not yet been downloaded), then click **Run & Import Result to GE Database**.
+4. Refresh/view the Exam in the GE Browser to inspect the derived series natively in the GE Viewer.
 
 ### From the Command Line (Headless)
 ```bash
+# List all 15 apps and bundle installation status
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --list-apps
+
+# Download & SHA-256 verify one or more Linux x64 app bundles (or "all")
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --install-bundle n4,degibbs,brain-extraction
+
+# Run offline self-checks
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --self-check n4,degibbs,brain-extraction,qsmxt,probe
+
 # Inspect exams and series in the GE database
-/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp --list-db
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --list-db
 
-# Run QSMxT on Exam 1 (auto-detecting Magnitude & Phase) and import result back to DB
-/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp --cli --exam 1 --fft-padding
+# Run N4 bias correction on Exam 1, Series 5 and import result to GE dbexpress
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app n4 --exam 1 --series 5
 
-# Explicit series selection and algorithm options (rts, ilsqr, tv, tkd, star, medi, tgv)
-/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp --cli --exam 1 --mag-series 5 --phase-series 6 --qsm-algorithm rts --fft-padding
+# Run Brain Extraction (BET or SynthStrip) — writes both skull-stripped volume & binary mask
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app brain-extraction --exam 1 --series 5 --opt method=bet
+
+# Run QSMxT on Exam 1 (auto-detecting Magnitude & Phase)
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app qsmxt --exam 1 --opt qsm_algorithm=rts --opt fft_padding=true
+
+# Run de-identified GE DICOM probe on Exam 1
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app probe --exam 1
+```
+
+## Running Unit Tests
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ## Verification Screenshots (GE SignaWorksSDK MR31.0 VM)
 
-### 1. GE SIGNAWorks Browser — Imported Dataset, QSM Result & Registered `QSMxT` Data App
+### 1. GE SIGNAWorks Browser — Imported Dataset, QSM Result & Registered Data Apps
 ![GE SIGNAWorks Browser](screenshots/01_ge_browser_data_apps.png)
 
-### 2. QSMxT GE Data App GUI Launched Over GE Browser
+### 2. Data App GUI Launched Over GE Browser
 ![QSMxT Data App GUI](screenshots/02_qsmxt_dataapp_launched.png)
 
 ### 3. Reconstructed QSM Series Opened Natively in GE SIGNAWorks Viewer

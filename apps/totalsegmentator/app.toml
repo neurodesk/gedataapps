@@ -1,0 +1,74 @@
+id = "totalsegmentator"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[ge]
+app_name = "TotalSegmentator"
+description = "Whole-body & abdominal MRI segmentation"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[self_check]
+command = "totalsegmentator/totalsegmentator"
+args = ["self-check"]
+min_free_ram_mib = 8192
+
+[[options]]
+name = "resolution"
+default = "fast"
+allowed_values = ["fast", "full"]
+expose_in_xml = false
+description = "TotalSegmentator MRI resolution (fast = 3 mm single-model default; full = 1.5 mm multi-part model requiring higher RAM)"
+
+[[outputs]]
+id = "mr_structures"
+series_description = "TotalSegmentator MRI labels"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "totalsegmentator-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--task", "total_mr", "--resolution", "{opt:resolution}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from TotalSegmentator MRI (task=total_mr, resolution={opt:resolution}); unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 3600
+archive_layout = "single-top-dir"
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_totalseg_total_mr.nii.gz"
+
+[packaging]
+allowed_native_subtree = "totalsegmentator"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "totalsegmentator/LICENSE",
+  "totalsegmentator/NOTICE",
+  "totalsegmentator/licenses/node/LICENSE",
+  "totalsegmentator/licenses/onnxruntime/LICENSE",
+  "totalsegmentator/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "totalsegmentator-cli"
+relative_path = "totalsegmentator/totalsegmentator"
+archive_sha256 = "460ed6af57f4387399b4c45bf2efc05082260d3aff2937c2f1caeb6dca9ff9e6"
+source_url = "https://github.com/neurodesk/webapps/releases/download/totalsegmentator-v0.1.20261124/totalsegmentator-0.1.20261124-linux-x64.tar.gz"
+license = "Apache-2.0 code & openly released TotalSegmentator v2/v2.5 weights (see totalsegmentator/LICENSE, totalsegmentator/NOTICE, totalsegmentator/licenses/node/LICENSE, totalsegmentator/licenses/onnxruntime/LICENSE, and totalsegmentator/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "2916a7bc64511eb20fb976a994799183cc1bfdd03395bf5d8edef54a58dee06f"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260724/dcm2niix_lnx.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

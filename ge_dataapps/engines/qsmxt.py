@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""QSMxT engine for the unified GE SIGNAWorks Data Apps framework."""
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+
+import numpy as np
+import pydicom
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+from .. import ge_db, manifest as manifest_mod
+
+STAGE_PROGRESS = [
+    ("Loading NIfTI metadata", 0.18, "Loading NIfTI metadata..."),
+    ("Rescaling phase", 0.24, "Rescaling phase to radians..."),
+    ("Creating mask", 0.30, "Computing brain mask..."),
+    ("Brain mask complete", 0.38, "Brain mask complete"),
+    ("Phase unwrapping", 0.45, "Unwrapping phase (ROMEO)..."),
+    ("Field map complete", 0.52, "Field map complete"),
+    ("Background field removal", 0.58, "Removing background field..."),
+    ("Background-field removal complete", 0.70, "Background removal complete"),
+    ("Dipole inversion", 0.74, "Running dipole inversion..."),
+    ("Dipole inversion complete", 0.86, "Dipole inversion complete"),
+    ("Exporting DICOM", 0.89, "Exporting QSM DICOMs..."),
+    ("DICOM export", 0.91, "DICOM export complete"),
+]
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _run_dcm2niix(dcm2niix, dicom_dir, out_dir, prefix, log_cb=None):
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [dcm2niix, "-z", "n", "-b", "y", "-f", prefix, "-o", out_dir, dicom_dir]
+    if log_cb:
+        log_cb("Running: " + " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    stdout, _ = proc.communicate(timeout=180)
+    if log_cb:
+        for line in stdout.splitlines():
+            if line.strip():
+                log_cb("  [dcm2niix] " + line)
+    if proc.returncode != 0:
+        raise RuntimeError("dcm2niix failed (rc={0}):\n{1}".format(proc.returncode, stdout))
+
+    pairs = []
+    for nii in sorted(glob.glob(os.path.join(out_dir, "*.nii"))):
+        js = nii[:-4] + ".json"
+        meta = {}
+        if os.path.isfile(js):
+            with open(js, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        pairs.append((int(meta.get("EchoNumber", 0) or 0), float(meta.get("EchoTime", 0.0) or 0.0), nii, js, meta))
+    pairs.sort(key=lambda x: (x[1], x[0], x[2]))
+    if not pairs:
+        raise RuntimeError("dcm2niix produced no NIfTI files for " + dicom_dir)
+    return pairs
+
+
+def _prepare_dicoms_for_ge_db(dicom_files, dest_dir, ref_ds, series_number, series_description, log_cb=None):
+    os.makedirs(dest_dir, exist_ok=True)
+    new_series_uid = generate_uid()
+    copy_attrs = [
+        "StudyInstanceUID", "FrameOfReferenceUID", "PatientName", "PatientID",
+        "StudyID", "StudyDate", "StudyTime", "StudyDescription",
+        "AccessionNumber", "PatientBirthDate", "PatientSex",
+    ]
+    out_files = []
+    for idx, src in enumerate(dicom_files, 1):
+        ds = pydicom.dcmread(src)
+        for attr in copy_attrs:
+            val = getattr(ref_ds, attr, None)
+            if val is not None and (attr in ("StudyInstanceUID", "PatientName", "PatientID", "StudyID", "StudyDate", "StudyTime") or not getattr(ds, attr, None)):
+                setattr(ds, attr, val)
+
+        ds.SeriesInstanceUID = new_series_uid
+        ds.SeriesNumber = int(series_number)
+        ds.SeriesDescription = series_description[:64]
+        if not getattr(ds, "Modality", None):
+            ds.Modality = "MR"
+
+        # Store QSM chi maps in 12-bit-in-16-bit unsigned ppb (ppm*1000 + 2048) with W=300 L=0
+        if "qsm" in series_description.lower() or "chi" in series_description.lower():
+            try:
+                raw = ds.pixel_array.astype(np.float64)
+                slope = float(getattr(ds, "RescaleSlope", 1.0))
+                intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+                ppm = raw * slope + intercept
+                ppb_u16 = np.clip(np.rint(ppm * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+                ds.PixelData = ppb_u16.tobytes()
+                ds.BitsAllocated = 16
+                ds.BitsStored = 12
+                ds.HighBit = 11
+                ds.PixelRepresentation = 0
+                ds.PhotometricInterpretation = "MONOCHROME2"
+                ds.RescaleSlope = "1"
+                ds.RescaleIntercept = "-2048"
+                ds.RescaleType = "PPB"
+                ds.WindowCenter = "0"
+                ds.WindowWidth = "300"
+                ds.add_new((0x0028, 0x0106), "US", int(ppb_u16.min()))
+                ds.add_new((0x0028, 0x0107), "US", int(ppb_u16.max()))
+            except Exception:
+                pass
+
+        new_sop_uid = generate_uid()
+        ds.SOPInstanceUID = new_sop_uid
+        if not hasattr(ds, "file_meta") or ds.file_meta is None:
+            ds.file_meta = pydicom.dataset.FileMetaDataset()
+        ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
+        ds.file_meta.MediaStorageSOPInstanceUID = new_sop_uid
+        if not getattr(ds.file_meta, "TransferSyntaxUID", None):
+            ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        if not getattr(ds.file_meta, "ImplementationClassUID", None):
+            ds.file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+        ds.is_little_endian = True
+        ds.is_implicit_VR = (ds.file_meta.TransferSyntaxUID == pydicom.uid.ImplicitVRLittleEndian)
+
+        dst = os.path.join(dest_dir, "qsm_{0:05d}.dcm".format(idx))
+        ds.save_as(dst, write_like_original=False)
+        out_files.append(dst)
+
+    if log_cb:
+        log_cb("Prepared {0} GE-compatible DICOMs (Series #{1}: '{2}')".format(len(out_files), series_number, series_description))
+    return new_series_uid, out_files
+
+
+def run(
+    manifest,
+    exam_info,
+    role_series_map,
+    resolved_options,
+    n_procs=4,
+    bundles_dir=None,
+    keep_workdir=False,
+    log_cb=None,
+    progress_cb=None,
+    cancel_event=None,
+):
+    t0 = time.time()
+
+    def _log(msg):
+        if log_cb:
+            log_cb(msg)
+
+    def _prog(frac, msg):
+        if progress_cb:
+            progress_cb(frac, msg)
+
+    def _check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled by user.")
+
+    mag_series = role_series_map.get("magnitude")
+    phase_series = role_series_map.get("phase")
+    if not mag_series or not phase_series:
+        raise RuntimeError("QSMxT requires both Magnitude and Phase series.")
+
+    qsmxt_bin = manifest_mod.find_asset_path(manifest, "qsmxt", bundles_dir=bundles_dir)
+    dcm2niix_bin = manifest_mod.find_asset_path(manifest, "dcm2niix", bundles_dir=bundles_dir)
+    if not qsmxt_bin or not dcm2niix_bin:
+        raise FileNotFoundError("QSMxT or dcm2niix binary not found. Run: run_ge_dataapp --install-bundle qsmxt")
+
+    _prog(0.03, "Reading Magnitude & Phase DICOM paths from GE database...")
+    mag_files = ge_db.get_series_dicom_files(mag_series)
+    phase_files = ge_db.get_series_dicom_files(phase_series)
+    if not mag_files or not phase_files:
+        raise RuntimeError("Missing DICOM files in GE image pool for Magnitude or Phase series.")
+
+    work_dir = tempfile.mkdtemp(prefix="gedataapp_qsmxt_")
+    _log("Exam {0} ({1}): Mag #{2} ({3} imgs), Phase #{4} ({5} imgs) | work={6}".format(
+        exam_info.get("dcm_exam_id"), exam_info.get("patient_name"),
+        mag_series.get("dcm_series_id"), len(mag_files),
+        phase_series.get("dcm_series_id"), len(phase_files), work_dir,
+    ))
+
+    try:
+        _check_cancel()
+        _prog(0.08, "Converting Magnitude & Phase DICOMs to BIDS...")
+        dicoms_dir = os.path.join(work_dir, "dicoms")
+        os.makedirs(os.path.join(dicoms_dir, "mag"), exist_ok=True)
+        os.makedirs(os.path.join(dicoms_dir, "phase"), exist_ok=True)
+        for i, src in enumerate(mag_files, 1):
+            _link_or_copy(src, os.path.join(dicoms_dir, "mag", "mag_{0:05d}.dcm".format(i)))
+        for i, src in enumerate(phase_files, 1):
+            _link_or_copy(src, os.path.join(dicoms_dir, "phase", "phase_{0:05d}.dcm".format(i)))
+
+        ref_ds = pydicom.dcmread(mag_files[0], stop_before_pixels=True)
+        mag_pairs = _run_dcm2niix(dcm2niix_bin, os.path.join(dicoms_dir, "mag"), os.path.join(work_dir, "nifti_mag"), "mag", _log)
+        phs_pairs = _run_dcm2niix(dcm2niix_bin, os.path.join(dicoms_dir, "phase"), os.path.join(work_dir, "nifti_phase"), "phase", _log)
+        n_echoes = min(len(mag_pairs), len(phs_pairs))
+
+        bids_dir = os.path.join(work_dir, "bids")
+        anat_dir = os.path.join(bids_dir, "sub-01", "anat")
+        os.makedirs(anat_dir, exist_ok=True)
+        with open(os.path.join(bids_dir, "dataset_description.json"), "w", encoding="utf-8") as fh:
+            json.dump({"Name": "GE SIGNAWorks QSMxT", "BIDSVersion": "1.8.0", "DatasetType": "raw"}, fh, indent=2)
+
+        for e_idx in range(n_echoes):
+            _, _, m_nii, _, m_meta = mag_pairs[e_idx]
+            _, _, p_nii, _, p_meta = phs_pairs[e_idx]
+            if n_echoes == 1:
+                m_stem, p_stem = "sub-01_part-mag_T2starw", "sub-01_part-phase_T2starw"
+            else:
+                m_stem = "sub-01_echo-{0}_part-mag_MEGRE".format(e_idx + 1)
+                p_stem = "sub-01_echo-{0}_part-phase_MEGRE".format(e_idx + 1)
+            for src_nii, meta, stem, is_phs in ((m_nii, m_meta, m_stem, False), (p_nii, p_meta, p_stem, True)):
+                shutil.copy2(src_nii, os.path.join(anat_dir, stem + ".nii"))
+                sc = dict(meta)
+                for k in ("StudyInstanceUID", "FrameOfReferenceUID", "StudyDate", "StudyTime"):
+                    val = getattr(ref_ds, k, None)
+                    if val and k not in sc:
+                        sc[k] = str(val)
+                it = sc.get("ImageType", [])
+                if isinstance(it, list):
+                    up = [str(t).upper() for t in it]
+                    if is_phs and "P" not in up and "PHASE" not in up:
+                        sc["ImageType"] = it + ["P"]
+                    elif not is_phs and "M" not in up and "MAGNITUDE" not in up:
+                        sc["ImageType"] = it + ["M"]
+                with open(os.path.join(anat_dir, stem + ".json"), "w", encoding="utf-8") as fh:
+                    json.dump(sc, fh, indent=2)
+
+        _check_cancel()
+        out_dir = os.path.join(work_dir, "out")
+        os.makedirs(out_dir, exist_ok=True)
+        pipeline = resolved_options.get("pipeline", "qsmxt-defaults")
+        qsm_alg = resolved_options.get("qsm_algorithm", "rts")
+        fft_pad = str(resolved_options.get("fft_padding", "true")).lower() == "true"
+        export_swi = str(resolved_options.get("export_swi", "false")).lower() == "true"
+        outputs = "chimap,swi" if export_swi else "chimap"
+
+        cmd = [
+            qsmxt_bin, "run", bids_dir, out_dir,
+            "--export-dicom", "--source-dicom", dicoms_dir,
+            "--dicom-outputs", outputs,
+            "--events", os.path.join(work_dir, "events.jsonl"),
+            "--n-procs", str(int(n_procs)),
+        ]
+        if pipeline and pipeline != "qsmxt-defaults":
+            cmd.extend(["--pipeline", pipeline])
+        if qsm_alg and qsm_alg != "default":
+            cmd.extend(["--qsm-algorithm", qsm_alg])
+        if fft_pad:
+            cmd.append("--fft-padding")
+
+        _prog(0.15, "Running QSMxT reconstruction...")
+        _log("Running: " + " ".join(cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
+        cur_p = 0.15
+        for raw_line in iter(proc.stdout.readline, ""):
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                proc.wait(timeout=5)
+                raise RuntimeError("Cancelled by user.")
+            ln = raw_line.rstrip("\r\n")
+            if ln:
+                _log("  [qsmxt] " + ln)
+                if "qsmxt::commands::recommend" not in ln:
+                    for needle, frac, label in STAGE_PROGRESS:
+                        if needle in ln and frac > cur_p:
+                            cur_p = frac
+                            _prog(cur_p, label)
+                            break
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError("qsmxt run exited with code {0}".format(rc))
+
+        exported_dirs = []
+        for root, _, files in os.walk(out_dir):
+            dcms = [os.path.join(root, f) for f in sorted(files) if f.lower().endswith((".dcm", ".ima"))]
+            if dcms:
+                exported_dirs.append((root, dcms))
+        if not exported_dirs:
+            raise RuntimeError("QSMxT produced no exported DICOM files.")
+
+        existing = ge_db.list_series(exam_info["exam_id"])
+        next_ser = ge_db.next_series_number(existing, base=900)
+        base_desc = (mag_series.get("series_description") or "").strip()
+        imported = []
+        for idx, (src_dir, dcms) in enumerate(exported_dirs):
+            fl = os.path.basename(src_dir).lower()
+            sfx = "QSM ppb" if ("chimap" in fl or "qsm" in fl or len(exported_dirs) == 1) else ("SWI" if "swi" in fl else fl[:20])
+            desc = "QSMxT {0} ({1})".format(sfx, base_desc)[:64] if base_desc else "QSMxT {0}".format(sfx)[:64]
+            snum = next_ser + idx
+            ge_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(snum))
+            suid, _ = _prepare_dicoms_for_ge_db(dcms, ge_dir, ref_ds, snum, desc, _log)
+            _prog(0.95, "Importing {0} into GE database...".format(desc))
+            inst = ge_db.install_dicom_dir(ge_dir, log_cb=_log)
+            imported.append({"series_number": snum, "series_description": desc, "series_uid": suid, "image_count": inst["installed_count"]})
+
+        updated = ge_db.list_series(exam_info["exam_id"])
+        uids = set(s["series_uid"] for s in imported)
+        verified = [s for s in updated if s.get("series_uid") in uids]
+        elapsed = time.time() - t0
+        _prog(1.0, "Complete! Imported {0} series ({1:.1f}s)".format(len(verified), elapsed))
+        return {
+            "app_id": "qsmxt",
+            "exam_id": exam_info["exam_id"],
+            "dcm_exam_id": exam_info["dcm_exam_id"],
+            "patient_name": exam_info["patient_name"],
+            "options": resolved_options,
+            "imported_series": imported,
+            "verified_db_series": verified,
+            "elapsed_seconds": elapsed,
+            "work_dir": work_dir if keep_workdir else None,
+        }
+    finally:
+        if not keep_workdir:
+            shutil.rmtree(work_dir, ignore_errors=True)

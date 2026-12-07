@@ -1,0 +1,64 @@
+id = "n4"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[ge]
+app_name = "N4"
+description = "N4ITK bias field inhomogeneity correction (WASM)"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "mr_volume"
+required = true
+min_contrasts = 1
+
+[self_check]
+command = "n4/n4"
+args = ["self-check"]
+min_free_ram_mib = 4096
+
+[[outputs]]
+id = "n4_corrected"
+series_description = "N4 bias-corrected"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "n4-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\N4_CORRECTED"
+derivation_description = "Derived from N4ITK bias field correction; Classic MR intensity image"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+
+[webapp.output]
+kind = "directory-bids-derivative"
+desc = "n4"
+
+[packaging]
+disallow_native_libs = true
+required_notices = ["dcm2niix.LICENSE", "n4/LICENSE", "n4/NOTICE"]
+
+[[assets]]
+id = "n4-cli"
+relative_path = "n4/n4"
+archive_sha256 = "d8fc2f925d09c0c84f95aaf0b57a1a41af6bacbd7c629747c2de80c44ad88f2a"
+source_url = "https://github.com/neurodesk/webapps/releases/download/n4-v0.6.20261119/n4-0.6.20261119-linux-x64.tar.gz"
+license = "Apache-2.0 AND MPL-2.0 / MIT MindGrab (see n4/LICENSE and n4/NOTICE)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "2916a7bc64511eb20fb976a994799183cc1bfdd03395bf5d8edef54a58dee06f"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260724/dcm2niix_lnx.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

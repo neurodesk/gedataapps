@@ -1,0 +1,66 @@
+id = "degibbs"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[ge]
+app_name = "Degibbs"
+description = "Gibbs ringing removal (MRtrix3 mrdegibbs WASM)"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[self_check]
+command = "degibbs/degibbs"
+args = ["self-check"]
+min_free_ram_mib = 4096
+
+[[outputs]]
+id = "degibbs_corrected"
+series_description = "Gibbs ringing corrected"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "degibbs-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\DEGIBBS"
+derivation_description = "Derived from MRtrix3 mrdegibbs port (Kellner et al. 2016); Classic MR intensity image"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+archive_layout = "single-top-dir"
+
+[webapp.output]
+kind = "directory-bids-derivative"
+desc = "degibbs"
+
+[packaging]
+disallow_native_libs = true
+required_notices = [
+  "dcm2niix.LICENSE",
+  "degibbs/LICENSE",
+  "degibbs/NOTICE",
+  "degibbs/licenses/node/LICENSE",
+  "degibbs/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "degibbs-cli"
+relative_path = "degibbs/degibbs"
+archive_sha256 = "2586017e1c655623209971ce7ddf6d3536e114ffb1912dd145d6502fb7bd69d2"
+source_url = "https://github.com/neurodesk/webapps/releases/download/degibbs-v0.4.20261119/degibbs-0.4.20261119-linux-x64.tar.gz"
+license = "MPL-2.0 (MRtrix3 mrdegibbs port; see degibbs/LICENSE, degibbs/NOTICE, degibbs/licenses/node/LICENSE, and degibbs/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "2916a7bc64511eb20fb976a994799183cc1bfdd03395bf5d8edef54a58dee06f"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260724/dcm2niix_lnx.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

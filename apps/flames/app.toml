@@ -1,0 +1,81 @@
+id = "flames"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[ge]
+app_name = "FLAMeS"
+description = "White-matter lesion segmentation from FLAIR"
+mode = "FLOAT"
+selection = "SELECTED"
+instances = "ONE_INST_ONLY"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "flair"
+required = true
+description_hints = ["flair", "dark_fluid", "dark-fluid", "darkfluid"]
+exclude_hints = ["t1", "t1w", "t1_flair", "t1flair"]
+min_contrasts = 1
+
+[self_check]
+command = "flames/flames"
+args = ["self-check"]
+min_free_ram_mib = 8192
+
+[[options]]
+name = "folds"
+default = "1"
+allowed_values = ["1", "5"]
+expose_in_xml = false
+description = "FLAMeS ensemble fold count (1 for fast single-fold inference, 5 for full ensemble)"
+
+[[options]]
+name = "allow_any_series"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Set allow_any_series=true in PRIDE command arguments to bypass FLAIR SeriesDescription/ProtocolName hint matching for non-standard site protocol names (override is recorded in DICOM DerivationDescription and job-summary.json)"
+
+[[outputs]]
+id = "lesions"
+series_description = "FLAMeS WM lesion mask"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "flames-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--offline", "--folds", "{opt:folds}"]
+grid_mode = "source-slices"
+grid_check = "edge-aligned"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from FLAMeS white-matter lesion segmentation; unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = false
+timeout_secs = 3600
+role_override_option = "allow_any_series"
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_lesions.nii"
+
+[packaging]
+allowed_native_subtree = "flames"
+required_notices = ["dcm2niix.LICENSE", "flames/LICENSE", "flames/NOTICE"]
+
+[[assets]]
+id = "flames-cli"
+relative_path = "flames/flames"
+archive_sha256 = "be19088cbe196209f3e6f8f91fe7a7d7f9c9286fc0cfb9fa962a6badc37360dd"
+source_url = "https://github.com/neurodesk/webapps/releases/download/white-matter-lesions-v0.5.20261119/flames-0.5.20261119-linux-x64.tar.gz"
+license = "Apache-2.0 code / CC-BY-4.0 FLAMeS weights / MIT SynthStrip (see flames/LICENSE and flames/NOTICE)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+archive_sha256 = "2916a7bc64511eb20fb976a994799183cc1bfdd03395bf5d8edef54a58dee06f"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20260724/dcm2niix_lnx.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

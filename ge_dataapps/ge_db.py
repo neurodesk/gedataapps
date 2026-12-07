@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GE SIGNAWorks / Nuevo Image Database (dbexpress) interface.
+"""GE SIGNAWorks / Nuevo Image Database (dbexpress) interface for all Neurodesk Data Apps.
 
 Compatible with Python 3.6+ on GE SignaWorksSDK MR31.0 (SUSE Linux Enterprise).
 """
@@ -11,7 +11,10 @@ import re
 import shlex
 import subprocess
 
-import pydicom
+try:
+    import pydicom
+except ImportError:
+    pydicom = None
 
 NUEVO_HOME = os.environ.get("NUEVO_HOME", "/export/home/sdc/nuevo")
 SDC_HOME = os.environ.get("SDCHOME", "/export/home/sdc")
@@ -20,8 +23,8 @@ EXECUTE_QUERY = os.path.join(NUEVO_HOME, "scripts", "util", "executequery.sh")
 DB_EXPRESS_INSTALL = os.path.join(NUEVO_HOME, "bin", "dbExpressInstall")
 PATH_EXTRACT = "/export/home/service/cclass/pathExtract"
 
-_ROW_PREFIX = "QSMXT_ROW::"
-_FIELD_SEP = "::QSMXT_SEP::"
+_ROW_PREFIX = "GEDATA_ROW::"
+_FIELD_SEP = "::GEDATA_SEP::"
 
 
 def _sdc_env():
@@ -110,23 +113,27 @@ def list_exams():
 
 
 def _classify_series_role(image_type, series_desc, sample_dicom_path=None):
-    """Classify a series as 'magnitude', 'phase', 'qsm', or 'other'."""
+    """Classify a series for quick UI display ('magnitude', 'phase', 'derived', 'mr', etc.)."""
     desc_l = (series_desc or "").lower()
     it_tokens = [t.strip().upper() for t in (image_type or "").replace("/", "\\").split("\\") if t.strip()]
 
-    if "qsm" in desc_l and ("chi" in desc_l or "qsmxt" in desc_l or "suscept" in desc_l or "DERIVED" in it_tokens):
-        return "qsm"
-    if "swi" in desc_l and "DERIVED" in it_tokens:
-        return "qsm"
+    if "DERIVED" in it_tokens:
+        if "QC_REPORT" in it_tokens or "qc" in desc_l or "report" in desc_l:
+            return "qc_report"
+        if "SEGMENTATION" in it_tokens or any(
+            k in desc_l for k in ("label", "mask", "seg", "parcellation", "lesion", "muscle", "tumour")
+        ):
+            return "segmentation"
+        if any(k in desc_l for k in ("qsmxt", "qsm ppb", "qsm (", "suscept", "chimap")):
+            return "qsm"
+        return "derived"
 
-    # Standard DICOM ImageType tokens (Siemens/Philips/GE): M or MAGNITUDE vs P or PHASE
     if "P" in it_tokens or "PHASE" in it_tokens or "PHASE MAP" in it_tokens:
         return "phase"
     if "M" in it_tokens or "MAGNITUDE" in it_tokens:
         return "magnitude"
 
-    # Inspect a sample DICOM header for GE private tag (0043,102f) or ImageType/Rescale
-    if sample_dicom_path and os.path.isfile(sample_dicom_path):
+    if pydicom is not None and sample_dicom_path and os.path.isfile(sample_dicom_path):
         try:
             ds = pydicom.dcmread(sample_dicom_path, stop_before_pixels=True)
             img_type = [str(x).upper() for x in getattr(ds, "ImageType", [])]
@@ -134,7 +141,6 @@ def _classify_series_role(image_type, series_desc, sample_dicom_path=None):
                 return "phase"
             if "M" in img_type or "MAGNITUDE" in img_type:
                 return "magnitude"
-            # GE private tag (0043,102f): 0=Magnitude, 1=Phase, 2=Real, 3=Imaginary
             ge_img_type = ds.get((0x0043, 0x102F), None)
             if ge_img_type is not None:
                 val = ge_img_type.value
@@ -151,7 +157,23 @@ def _classify_series_role(image_type, series_desc, sample_dicom_path=None):
         return "phase"
     if any(k in desc_l for k in ("mag", "_m_", "magnitude")):
         return "magnitude"
-    return "other"
+    if "flair" in desc_l or "dark_fluid" in desc_l or "dark-fluid" in desc_l:
+        return "flair"
+    if any(k in desc_l for k in ("dwi", "dti", "diff", "tensor")):
+        return "dwi"
+    if any(k in desc_l for k in ("t1", "mprage", "bravo", "fspgr")):
+        return "t1w"
+    return "mr"
+
+
+def get_series_pool_dir(patient_id, exam_id, image_set_id):
+    return os.path.join(
+        SDC_IMAGE_POOL,
+        "images",
+        "p{0}".format(int(patient_id)),
+        "e{0}".format(int(exam_id)),
+        "s{0}".format(int(image_set_id)),
+    )
 
 
 def list_series(exam_id):
@@ -192,8 +214,7 @@ def list_series(exam_id):
         item["pool_dir"] = pool_dir
         sample_path = None
         if os.path.isdir(pool_dir):
-            entries = sorted(os.listdir(pool_dir))
-            for e in entries:
+            for e in sorted(os.listdir(pool_dir)):
                 fp = os.path.join(pool_dir, e)
                 if os.path.isfile(fp):
                     sample_path = fp
@@ -203,20 +224,8 @@ def list_series(exam_id):
     return series_list
 
 
-def get_series_pool_dir(patient_id, exam_id, image_set_id):
-    """Return the GE image pool directory for (patient_id, exam_id, image_set_id)."""
-    return os.path.join(
-        SDC_IMAGE_POOL,
-        "images",
-        "p{0}".format(int(patient_id)),
-        "e{0}".format(int(exam_id)),
-        "s{0}".format(int(image_set_id)),
-    )
-
-
 def get_series_dicom_files(series_info):
     """Return sorted list of DICOM file paths in the GE image pool for a series."""
-    # Primary: direct uniquely-keyed GE image pool path p<pid>/e<eid>/s<sid>
     pool_dir = series_info.get("pool_dir") or get_series_pool_dir(
         series_info["patient_id"], series_info["exam_id"], series_info["image_set_id"]
     )
@@ -227,7 +236,6 @@ def get_series_dicom_files(series_info):
             if os.path.isfile(fp):
                 files.append(fp)
 
-    # Fallback: GE pathExtract utility
     if not files and os.path.isfile(PATH_EXTRACT):
         dcm_exam_id = series_info.get("dcm_exam_id", "")
         dcm_series_id = series_info.get("dcm_series_id", "")
@@ -263,10 +271,7 @@ def get_series_dicom_files(series_info):
 
 
 def parse_selection_file(selection_file=None):
-    """Parse GE Nuevo Browser $SDC_SELECTION_FILE and return detected exam/series IDs.
-
-    Returns dict: {"paths": [...], "exam_id": int|None, "image_set_ids": [int, ...], "study_uid": str|None}
-    """
+    """Parse GE Nuevo Browser $SDC_SELECTION_FILE and return detected exam/series IDs."""
     if selection_file is None:
         selection_file = os.environ.get("SDC_SELECTION_FILE", "/usr/tmp/sdc_selection")
     result = {
@@ -283,34 +288,102 @@ def parse_selection_file(selection_file=None):
     seen_series = set()
     with open(selection_file, "r", encoding="utf-8", errors="replace") as fh:
         for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            token = line.split()[0]
-            if not os.path.exists(token):
-                continue
-            result["paths"].append(token)
-            m = pool_re.search(token)
-            if m:
-                eid = int(m.group(2))
-                sid = int(m.group(3))
-                if result["exam_id"] is None:
-                    result["exam_id"] = eid
-                if sid not in seen_series:
-                    seen_series.add(sid)
-                    result["image_set_ids"].append(sid)
+            for token in raw_line.strip().split():
+                if not token.startswith("/"):
+                    continue
+                if not os.path.exists(token):
+                    continue
+                result["paths"].append(token)
+                m = pool_re.search(token)
+                if m:
+                    eid = int(m.group(2))
+                    sid = int(m.group(3))
+                    if result["exam_id"] is None:
+                        result["exam_id"] = eid
+                    if sid not in seen_series:
+                        seen_series.add(sid)
+                        result["image_set_ids"].append(sid)
 
-    # Also read StudyInstanceUID from first DICOM if available
-    for p in result["paths"]:
-        if os.path.isfile(p):
-            try:
-                ds = pydicom.dcmread(p, stop_before_pixels=True)
-                result["study_uid"] = str(getattr(ds, "StudyInstanceUID", "")) or None
-                break
-            except Exception:
-                continue
+    if pydicom is not None:
+        for p in result["paths"]:
+            if os.path.isfile(p):
+                try:
+                    ds = pydicom.dcmread(p, stop_before_pixels=True)
+                    result["study_uid"] = str(getattr(ds, "StudyInstanceUID", "")) or None
+                    break
+                except Exception:
+                    continue
 
     return result
+
+
+def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
+    """Auto-assign GE database series to a manifest's declared [[inputs.roles]].
+
+    Returns Ordered dict {role_id: series_dict_or_None}.
+    """
+    preferred = list(preferred_series_ids or [])
+    roles = manifest.get("inputs", {}).get("roles", [])
+    if not roles:
+        roles = [{"id": "primary", "required": True}]
+
+    # Filter out derived/QC series as primary inputs unless no original series exist
+    orig = [s for s in series_list if s.get("role") not in ("qsm", "segmentation", "qc_report", "derived")]
+    pool = orig if orig else list(series_list)
+
+    assigned = {}
+    used_ids = set()
+
+    # Special fast-path for QSMxT magnitude + phase pairing
+    role_ids = [r["id"] for r in roles]
+    if "magnitude" in role_ids and "phase" in role_ids:
+        mag, phs = auto_select_mag_phase(series_list, preferred)
+        assigned["magnitude"] = mag
+        assigned["phase"] = phs
+        return assigned
+
+    for role in roles:
+        rid = role["id"]
+        hints = [h.lower() for h in role.get("description_hints", [])]
+        excludes = [e.lower() for e in role.get("exclude_hints", [])]
+        required = bool(role.get("required", True))
+
+        def _score(s):
+            if s["image_set_id"] in used_ids:
+                return -1000
+            desc = (s.get("series_description") or "").lower()
+            srole = (s.get("role") or "").lower()
+            # Exclude phase images for structural/intensity apps unless explicitly requested
+            if srole == "phase" and rid not in ("phase",):
+                return -500
+            if any(ex in desc for ex in excludes):
+                return -200
+            score = 0
+            if s["image_set_id"] in preferred:
+                score += 50
+            if hints:
+                if any(h in desc or h == srole for h in hints):
+                    score += 100
+                elif not required:
+                    return -100  # Don't auto-bind optional role without a hint match
+            elif rid in ("t1", "t1w") and (srole == "t1w" or any(k in desc for k in ("t1", "mprage", "bravo", "fspgr"))):
+                score += 80
+            elif rid in ("flair", "dwi", "t2", "t2w") and (rid in desc or rid == srole):
+                score += 80
+            if srole == "magnitude":
+                score += 15
+            return score
+
+        ranked = sorted(pool, key=_score, reverse=True)
+        best = ranked[0] if ranked and _score(ranked[0]) > -100 else None
+        if best is None and required:
+            # Fallback to first unused series in pool
+            best = next((s for s in pool if s["image_set_id"] not in used_ids), None)
+        assigned[rid] = best
+        if best is not None:
+            used_ids.add(best["image_set_id"])
+
+    return assigned
 
 
 def auto_select_mag_phase(series_list, preferred_series_ids=None):
@@ -330,7 +403,6 @@ def auto_select_mag_phase(series_list, preferred_series_ids=None):
     mag = _pick(mags)
     phase = _pick(phases)
 
-    # Prefer a mag/phase pair with matching SeriesDescription or image_count
     if mag and len(phases) > 1 and (not phase or phase["image_set_id"] not in preferred):
         for p in phases:
             if p["series_description"] == mag["series_description"] and p["image_count"] == mag["image_count"]:
@@ -346,7 +418,6 @@ def auto_select_mag_phase(series_list, preferred_series_ids=None):
 
 
 def next_series_number(series_list, base=900):
-    """Return an unused DICOM SeriesNumber >= base for the given exam."""
     used = set()
     for s in series_list:
         try:
@@ -360,11 +431,7 @@ def next_series_number(series_list, base=900):
 
 
 def install_dicom_dir(dicom_dir, log_cb=None):
-    """Install a directory of DICOM files into the GE Image Database via dbExpressInstall.
-
-    Must be executed as user `sdc` (or inside an `sdc` Nuevo session).
-    Returns dict: {"installed_count": int, "output": str}
-    """
+    """Install a directory of DICOM files into the GE Image Database via dbExpressInstall."""
     if not os.path.isdir(dicom_dir):
         raise ValueError("DICOM directory does not exist: {0}".format(dicom_dir))
 

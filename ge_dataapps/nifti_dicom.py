@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Pure-Python/NumPy/SciPy NIfTI-1 reader and GE Classic MR DICOM writer.
+
+Supports:
+  - Reading 3D and 4D NIfTI-1 (.nii and .nii.gz) with sform and qform affines
+  - Physical LPS -> RAS resampling onto source DICOM slices (`source-slices`)
+  - Direct orthogonal NIfTI-grid Classic MR slice synthesis (`nifti-grid`, e.g. SynthSR)
+  - 4D DWI Classic MR series export preserving per-volume diffusion metadata
+  - Output encodings: `label-map`, `intensity-image`, `quantitative-map`, `burned-in-report`
+  - Zero external dependencies beyond numpy, scipy, and pydicom (Python 3.6+)
+"""
+
+import gzip
+import math
+import os
+import struct
+
+import numpy as np
+import pydicom
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+from scipy import ndimage
+
+_NIFTI_DTYPES = {
+    2: np.uint8,
+    4: np.int16,
+    8: np.int32,
+    16: np.float32,
+    64: np.float64,
+    256: np.int8,
+    512: np.uint16,
+    768: np.uint32,
+}
+
+# Compact 5x7 uppercase/numeric bitmap font for burned-in 512x512 QC summary DICOMs
+_FONT_5X7 = {
+    " ": [0, 0, 0, 0, 0, 0, 0],
+    "-": [0, 0, 0, 31, 0, 0, 0],
+    ".": [0, 0, 0, 0, 0, 12, 12],
+    ":": [0, 12, 12, 0, 12, 12, 0],
+    "/": [1, 2, 4, 8, 16, 0, 0],
+    "(": [2, 4, 8, 8, 8, 4, 2],
+    ")": [8, 4, 2, 2, 2, 4, 8],
+    "%": [25, 26, 4, 8, 11, 19, 0],
+    "=": [0, 0, 31, 0, 31, 0, 0],
+    "0": [14, 17, 19, 21, 25, 17, 14],
+    "1": [4, 12, 4, 4, 4, 4, 14],
+    "2": [14, 17, 1, 6, 8, 16, 31],
+    "3": [30, 1, 1, 14, 1, 1, 30],
+    "4": [2, 6, 10, 18, 31, 2, 2],
+    "5": [31, 16, 30, 1, 1, 17, 14],
+    "6": [14, 16, 30, 17, 17, 17, 14],
+    "7": [31, 1, 2, 4, 8, 8, 8],
+    "8": [14, 17, 17, 14, 17, 17, 14],
+    "9": [14, 17, 17, 15, 1, 2, 28],
+    "A": [14, 17, 17, 31, 17, 17, 17],
+    "B": [30, 17, 17, 30, 17, 17, 30],
+    "C": [14, 17, 16, 16, 16, 17, 14],
+    "D": [28, 18, 17, 17, 17, 18, 28],
+    "E": [31, 16, 16, 30, 16, 16, 31],
+    "F": [31, 16, 16, 30, 16, 16, 16],
+    "G": [14, 17, 16, 23, 17, 17, 15],
+    "H": [17, 17, 17, 31, 17, 17, 17],
+    "I": [14, 4, 4, 4, 4, 4, 14],
+    "J": [7, 2, 2, 2, 18, 18, 12],
+    "K": [17, 18, 20, 24, 20, 18, 17],
+    "L": [16, 16, 16, 16, 16, 16, 31],
+    "M": [17, 27, 21, 21, 17, 17, 17],
+    "N": [17, 25, 21, 19, 17, 17, 17],
+    "O": [14, 17, 17, 17, 17, 17, 14],
+    "P": [30, 17, 17, 30, 16, 16, 16],
+    "Q": [14, 17, 17, 17, 21, 18, 13],
+    "R": [30, 17, 17, 30, 20, 18, 17],
+    "S": [15, 16, 16, 14, 1, 1, 30],
+    "T": [31, 4, 4, 4, 4, 4, 4],
+    "U": [17, 17, 17, 17, 17, 17, 14],
+    "V": [17, 17, 17, 17, 17, 10, 4],
+    "W": [17, 17, 17, 21, 21, 27, 17],
+    "X": [17, 17, 10, 4, 10, 17, 17],
+    "Y": [17, 17, 10, 4, 4, 4, 4],
+    "Z": [31, 1, 2, 4, 8, 16, 31],
+}
+
+
+def _qform_to_affine(quatern_b, quatern_c, quatern_d, qoffset_x, qoffset_y, qoffset_z, pixdim):
+    b, c, d = float(quatern_b), float(quatern_c), float(quatern_d)
+    a_sq = 1.0 - (b * b + c * c + d * d)
+    a = math.sqrt(a_sq) if a_sq > 0.0 else 0.0
+    R = np.array([
+        [a * a + b * b - c * c - d * d, 2.0 * (b * c - a * d), 2.0 * (b * d + a * c)],
+        [2.0 * (b * c + a * d), a * a + c * c - b * b - d * d, 2.0 * (c * d - a * b)],
+        [2.0 * (b * d - a * c), 2.0 * (c * d + a * b), a * a + d * d - b * b - c * c],
+    ], dtype=np.float64)
+    qfac = -1.0 if pixdim[0] < 0.0 else 1.0
+    sx, sy, sz = float(pixdim[1]), float(pixdim[2]), float(pixdim[3]) * qfac
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, 0] = R[:, 0] * sx
+    aff[:3, 1] = R[:, 1] * sy
+    aff[:3, 2] = R[:, 2] * sz
+    aff[:3, 3] = [float(qoffset_x), float(qoffset_y), float(qoffset_z)]
+    return aff
+
+
+def read_nifti(path):
+    """Read a 3D or 4D NIfTI-1 file (.nii or .nii.gz).
+
+    Returns dict: {"data": ndarray (float64), "affine": 4x4 RAS ndarray, "zooms": (dx, dy, dz), "shape": tuple}
+    """
+    opener = gzip.open if path.lower().endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        raw = fh.read()
+
+    if len(raw) < 348:
+        raise ValueError("NIfTI file too small (<348 bytes): {0}".format(path))
+
+    sizeof_hdr = struct.unpack("<i", raw[0:4])[0]
+    endian = "<" if sizeof_hdr == 348 else ">"
+    sizeof_hdr = struct.unpack(endian + "i", raw[0:4])[0]
+    if sizeof_hdr != 348:
+        raise ValueError("Unsupported NIfTI header size {0} in {1}".format(sizeof_hdr, path))
+
+    dims = struct.unpack(endian + "8h", raw[40:56])
+    ndim = int(dims[0])
+    datatype = struct.unpack(endian + "h", raw[70:72])[0]
+    pixdim = struct.unpack(endian + "8f", raw[76:108])
+    vox_offset = int(struct.unpack(endian + "f", raw[108:112])[0])
+    scl_slope, scl_inter = struct.unpack(endian + "2f", raw[112:120])
+    qform_code, sform_code = struct.unpack(endian + "2h", raw[252:256])
+    quatern = struct.unpack(endian + "6f", raw[256:280])
+    srow_x = struct.unpack(endian + "4f", raw[280:296])
+    srow_y = struct.unpack(endian + "4f", raw[296:312])
+    srow_z = struct.unpack(endian + "4f", raw[312:328])
+
+    if datatype not in _NIFTI_DTYPES:
+        raise ValueError("Unsupported NIfTI datatype {0} in {1}".format(datatype, path))
+
+    if ndim < 3 or ndim > 4:
+        raise ValueError("Expected 3D or 4D NIfTI, got ndim={0} in {1}".format(ndim, path))
+
+    shape = tuple(int(dims[i]) for i in range(1, ndim + 1))
+    # Squeeze degenerate 4th dim of size 1
+    if len(shape) == 4 and shape[3] == 1:
+        shape = shape[:3]
+
+    dt = np.dtype(_NIFTI_DTYPES[datatype]).newbyteorder(endian)
+    n_vox = 1
+    for s in shape:
+        n_vox *= s
+    offset = max(348, vox_offset)
+    arr = np.frombuffer(raw, dtype=dt, count=n_vox, offset=offset)
+    # NIfTI stores data in Fortran order (x fastest)
+    data = arr.reshape(shape, order="F").astype(np.float64)
+
+    if math.isfinite(scl_slope) and scl_slope != 0.0:
+        inter = scl_inter if math.isfinite(scl_inter) else 0.0
+        data = data * float(scl_slope) + float(inter)
+
+    if sform_code > 0:
+        affine = np.array([
+            list(srow_x),
+            list(srow_y),
+            list(srow_z),
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+    elif qform_code > 0:
+        affine = _qform_to_affine(
+            quatern[0], quatern[1], quatern[2],
+            quatern[3], quatern[4], quatern[5],
+            pixdim,
+        )
+    else:
+        affine = np.diag([abs(pixdim[1]) or 1.0, abs(pixdim[2]) or 1.0, abs(pixdim[3]) or 1.0, 1.0])
+
+    zooms = (
+        float(np.linalg.norm(affine[:3, 0])),
+        float(np.linalg.norm(affine[:3, 1])),
+        float(np.linalg.norm(affine[:3, 2])),
+    )
+    return {"data": data, "affine": affine, "zooms": zooms, "shape": data.shape}
+
+
+def _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=1):
+    """Sample a 3D NIfTI volume (RAS) onto a DICOM slice's exact physical LPS grid."""
+    rows = int(ds.Rows)
+    cols = int(ds.Columns)
+    ipp = np.array([float(x) for x in ds.ImagePositionPatient], dtype=np.float64)
+    iop = np.array([float(x) for x in ds.ImageOrientationPatient], dtype=np.float64)
+    row_vec = iop[0:3]  # along increasing column j
+    col_vec = iop[3:6]  # along increasing row i
+    ps = [float(x) for x in ds.PixelSpacing]
+    row_sp, col_sp = ps[0], ps[1]
+
+    ii = np.arange(rows, dtype=np.float64)[:, None]  # (R, 1)
+    jj = np.arange(cols, dtype=np.float64)[None, :]  # (1, C)
+
+    # Physical LPS coordinates of every pixel (R, C, 3)
+    lps_x = ipp[0] + jj * (col_sp * row_vec[0]) + ii * (row_sp * col_vec[0])
+    lps_y = ipp[1] + jj * (col_sp * row_vec[1]) + ii * (row_sp * col_vec[1])
+    lps_z = ipp[2] + jj * (col_sp * row_vec[2]) + ii * (row_sp * col_vec[2])
+
+    # LPS -> RAS: negate X and Y
+    ras_x = -lps_x
+    ras_y = -lps_y
+    ras_z = lps_z
+
+    vx = inv_affine[0, 0] * ras_x + inv_affine[0, 1] * ras_y + inv_affine[0, 2] * ras_z + inv_affine[0, 3]
+    vy = inv_affine[1, 0] * ras_x + inv_affine[1, 1] * ras_y + inv_affine[1, 2] * ras_z + inv_affine[1, 3]
+    vz = inv_affine[2, 0] * ras_x + inv_affine[2, 1] * ras_y + inv_affine[2, 2] * ras_z + inv_affine[2, 3]
+
+    nx, ny, nz = vol_3d.shape
+    in_bounds = (
+        (vx >= -0.5) & (vx <= nx - 0.5)
+        & (vy >= -0.5) & (vy <= ny - 0.5)
+        & (vz >= -0.5) & (vz <= nz - 0.5)
+    )
+    coords = np.array([vx.ravel(), vy.ravel(), vz.ravel()], dtype=np.float64)
+    sampled = ndimage.map_coordinates(vol_3d, coords, order=order, mode="constant", cval=0.0)
+    return sampled.reshape((rows, cols)), int(in_bounds.sum()), int(rows * cols)
+
+
+def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=None):
+    """Convert float64 2D slices into GE-friendly 12-bit/16-bit uint16 arrays + DICOM display metadata."""
+    stacked = np.stack(slices_f64, axis=0)
+    finite_mask = np.isfinite(stacked)
+    if not np.any(finite_mask):
+        stacked = np.zeros_like(stacked)
+    else:
+        stacked = np.where(finite_mask, stacked, 0.0)
+
+    if encoding == "label-map":
+        rounded = np.clip(np.rint(stacked), 0.0, 65535.0).astype(np.uint16)
+        vmax = int(rounded.max())
+        bits_stored = 12 if vmax <= 4095 else 16
+        wc = max(1, vmax // 2) if vmax > 0 else 1
+        ww = max(1, vmax) if vmax > 0 else 2
+        meta = {
+            "BitsAllocated": 16,
+            "BitsStored": bits_stored,
+            "HighBit": bits_stored - 1,
+            "PixelRepresentation": 0,
+            "RescaleSlope": None,
+            "RescaleIntercept": None,
+            "RescaleType": None,
+            "WindowCenter": str(wc),
+            "WindowWidth": str(ww),
+        }
+        return [rounded[i] for i in range(rounded.shape[0])], meta
+
+    if encoding == "quantitative-map":
+        if fixed_slope is not None:
+            slope = float(fixed_slope)
+            u16 = np.clip(np.rint(stacked / slope), 0.0, 65535.0).astype(np.uint16)
+            nz = stacked[stacked > 0]
+            if nz.size > 0:
+                lo, hi = float(np.percentile(nz, 2)), float(np.percentile(nz, 98))
+            else:
+                lo, hi = 0.0, 100.0
+            wc = max(1.0, (lo + hi) * 0.5)
+            ww = max(1.0, hi - lo)
+            meta = {
+                "BitsAllocated": 16,
+                "BitsStored": 16,
+                "HighBit": 15,
+                "PixelRepresentation": 0,
+                "RescaleSlope": "{0:g}".format(slope),
+                "RescaleIntercept": "0",
+                "RescaleType": ucum_unit or "US",
+                "WindowCenter": "{0:.1f}".format(wc),
+                "WindowWidth": "{0:.1f}".format(ww),
+            }
+            return [u16[i] for i in range(u16.shape[0])], meta
+        # Default quantitative-map (QSM ppm -> 12-bit ppb offset +2048)
+        u16 = np.clip(np.rint(stacked * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+        meta = {
+            "BitsAllocated": 16,
+            "BitsStored": 12,
+            "HighBit": 11,
+            "PixelRepresentation": 0,
+            "RescaleSlope": "1",
+            "RescaleIntercept": "-2048",
+            "RescaleType": "PPB",
+            "WindowCenter": "0",
+            "WindowWidth": "300",
+        }
+        return [u16[i] for i in range(u16.shape[0])], meta
+
+    # intensity-image: scale linearly into 12-bit unsigned (0..4095) with percentile window
+    vmin = float(stacked.min())
+    vmax = float(stacked.max())
+    if vmax <= vmin:
+        u16 = np.zeros(stacked.shape, dtype=np.uint16)
+        wc, ww = 2048, 4095
+        slope, inter = 1.0, 0.0
+    elif vmin >= 0.0 and vmax <= 4095.0 and vmax >= 10.0:
+        u16 = np.clip(np.rint(stacked), 0.0, 4095.0).astype(np.uint16)
+        nz = u16[u16 > 0]
+        if nz.size > 0:
+            p2, p98 = float(np.percentile(nz, 2)), float(np.percentile(nz, 98))
+            wc = max(1, int(round((p2 + p98) * 0.5)))
+            ww = max(1, int(round(p98 - p2)))
+        else:
+            wc, ww = 500, 1000
+        slope, inter = None, None
+    else:
+        scale = 4095.0 / (vmax - vmin)
+        u16 = np.clip(np.rint((stacked - vmin) * scale), 0.0, 4095.0).astype(np.uint16)
+        nz = u16[u16 > 0]
+        if nz.size > 0:
+            p2, p98 = float(np.percentile(nz, 2)), float(np.percentile(nz, 98))
+            wc = max(1, int(round((p2 + p98) * 0.5)))
+            ww = max(1, int(round(p98 - p2)))
+        else:
+            wc, ww = 2048, 4095
+        slope, inter = None, None
+
+    meta = {
+        "BitsAllocated": 16,
+        "BitsStored": 12,
+        "HighBit": 11,
+        "PixelRepresentation": 0,
+        "RescaleSlope": "{0:.6g}".format(slope) if slope is not None else None,
+        "RescaleIntercept": "{0:.6g}".format(inter) if inter is not None else None,
+        "RescaleType": None,
+        "WindowCenter": str(wc),
+        "WindowWidth": str(ww),
+    }
+    return [u16[i] for i in range(u16.shape[0])], meta
+
+
+def _finalize_dicom_slice(ds, pixel_u16, meta, series_uid, series_number, series_desc, image_type, derivation_desc, inst_num):
+    ds.SeriesInstanceUID = series_uid
+    ds.SeriesNumber = int(series_number)
+    ds.SeriesDescription = series_desc[:64]
+    ds.InstanceNumber = int(inst_num)
+    if image_type:
+        ds.ImageType = image_type.replace("/", "\\").split("\\")
+    if derivation_desc:
+        ds.DerivationDescription = derivation_desc[:1024]
+    if not getattr(ds, "Modality", None):
+        ds.Modality = "MR"
+
+    ds.Rows = int(pixel_u16.shape[0])
+    ds.Columns = int(pixel_u16.shape[1])
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.BitsAllocated = meta["BitsAllocated"]
+    ds.BitsStored = meta["BitsStored"]
+    ds.HighBit = meta["HighBit"]
+    ds.PixelRepresentation = meta["PixelRepresentation"]
+    ds.PixelData = np.ascontiguousarray(pixel_u16, dtype=np.uint16).tobytes()
+
+    if meta.get("RescaleSlope") is not None:
+        ds.RescaleSlope = str(meta["RescaleSlope"])
+        ds.RescaleIntercept = str(meta["RescaleIntercept"])
+        if meta.get("RescaleType"):
+            ds.RescaleType = str(meta["RescaleType"])
+    else:
+        for tag in ("RescaleSlope", "RescaleIntercept", "RescaleType"):
+            if tag in ds:
+                del ds[tag]
+
+    ds.WindowCenter = str(meta["WindowCenter"])
+    ds.WindowWidth = str(meta["WindowWidth"])
+    ds.add_new((0x0028, 0x0106), "US", int(pixel_u16.min()))
+    ds.add_new((0x0028, 0x0107), "US", int(pixel_u16.max()))
+
+    new_sop_uid = generate_uid()
+    ds.SOPInstanceUID = new_sop_uid
+    if not hasattr(ds, "file_meta") or ds.file_meta is None:
+        ds.file_meta = pydicom.dataset.FileMetaDataset()
+    ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
+    ds.file_meta.MediaStorageSOPInstanceUID = new_sop_uid
+    ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds.file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+    ds.is_little_endian = True
+    ds.is_implicit_VR = False
+
+
+def write_nifti_to_classic_dicoms(
+    nifti_path,
+    reference_dicom_files,
+    dest_dir,
+    series_number,
+    series_description,
+    encoding="intensity-image",
+    grid_mode="source-slices",
+    image_type="DERIVED\\PRIMARY\\OTHER",
+    derivation_description="",
+    fixed_slope=None,
+    ucum_unit=None,
+    min_in_bounds_percent=50.0,
+    require_nonzero_voxels=True,
+):
+    """Convert a 3D or 4D NIfTI volume to Classic MR DICOMs aligned to GE reference DICOMs."""
+    os.makedirs(dest_dir, exist_ok=True)
+    nii = read_nifti(nifti_path)
+    data = nii["data"]
+    affine = nii["affine"]
+    inv_affine = np.linalg.inv(affine)
+    series_uid = generate_uid()
+
+    # Load and sort reference DICOMs
+    ref_datasets = []
+    for p in reference_dicom_files:
+        ds = pydicom.dcmread(p)
+        inst = int(getattr(ds, "InstanceNumber", 0))
+        z = float(ds.ImagePositionPatient[2]) if hasattr(ds, "ImagePositionPatient") else float(inst)
+        ref_datasets.append((inst, z, p, ds))
+    ref_datasets.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    if not ref_datasets:
+        raise RuntimeError("No reference DICOM files provided.")
+
+    order = 0 if encoding == "label-map" else 1
+
+    # 4D DWI handling
+    if data.ndim == 4:
+        nt = data.shape[3]
+        n_ref = len(ref_datasets)
+        if n_ref % nt != 0:
+            raise RuntimeError(
+                "4D NIfTI has {0} volumes, which does not evenly divide {1} reference DICOM slices.".format(
+                    nt, n_ref
+                )
+            )
+        slices_per_vol = n_ref // nt
+        all_f64 = []
+        total_in = 0
+        total_vox = 0
+        for t in range(nt):
+            vol_3d = data[:, :, :, t]
+            for s in range(slices_per_vol):
+                ds = ref_datasets[t * slices_per_vol + s][3]
+                sl, ib, tv = _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=order)
+                all_f64.append(sl)
+                total_in += ib
+                total_vox += tv
+        coverage = 100.0 * total_in / max(1, total_vox)
+        if coverage < float(min_in_bounds_percent):
+            raise RuntimeError("4D output coverage {0:.1f}% < minimum {1}%".format(coverage, min_in_bounds_percent))
+        u16_list, meta = _encode_pixels_and_window(all_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
+        written = []
+        for idx, ((_, _, _, ref_ds), u16) in enumerate(zip(ref_datasets, u16_list), 1):
+            out_ds = ref_ds.copy()
+            _finalize_dicom_slice(
+                out_ds, u16, meta, series_uid, series_number, series_description,
+                image_type, derivation_description, idx,
+            )
+            dst = os.path.join(dest_dir, "IM_{0:05d}.dcm".format(idx))
+            out_ds.save_as(dst, write_like_original=False)
+            written.append(dst)
+        return {
+            "series_uid": series_uid,
+            "series_number": int(series_number),
+            "series_description": series_description,
+            "written_files": written,
+            "coverage_percent": coverage,
+            "nonzero_voxels": int(np.count_nonzero(np.stack(u16_list, axis=0))),
+            "nifti_data": data,
+            "nifti_zooms": nii["zooms"],
+        }
+
+    # 3D nifti-grid mode (e.g., SynthSR 1mm isotropic)
+    if grid_mode == "nifti-grid":
+        nx, ny, nz = data.shape
+        # Convert NIfTI RAS affine to DICOM LPS vectors
+        lps_aff = affine.copy()
+        lps_aff[0, :] *= -1.0
+        lps_aff[1, :] *= -1.0
+        dx = float(np.linalg.norm(lps_aff[:3, 0])) or 1.0
+        dy = float(np.linalg.norm(lps_aff[:3, 1])) or 1.0
+        dz = float(np.linalg.norm(lps_aff[:3, 2])) or 1.0
+        row_dir = lps_aff[:3, 0] / dx  # along x (columns)
+        col_dir = lps_aff[:3, 1] / dy  # along y (rows)
+        slices_f64 = [data[:, :, k].T for k in range(nz)]  # (ny, nx)
+        u16_list, meta = _encode_pixels_and_window(slices_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
+        nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+        if require_nonzero_voxels and nz_count == 0:
+            raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
+
+        template_ds = ref_datasets[0][3]
+        new_for_uid = generate_uid()
+        written = []
+        for k in range(nz):
+            out_ds = template_ds.copy()
+            origin = lps_aff[:3, 3] + float(k) * lps_aff[:3, 2]
+            out_ds.ImagePositionPatient = ["{0:.6f}".format(float(v)) for v in origin]
+            out_ds.ImageOrientationPatient = [
+                "{0:.6f}".format(float(v)) for v in list(row_dir) + list(col_dir)
+            ]
+            out_ds.PixelSpacing = ["{0:.6f}".format(dy), "{0:.6f}".format(dx)]
+            out_ds.SliceThickness = "{0:.6f}".format(dz)
+            out_ds.SpacingBetweenSlices = "{0:.6f}".format(dz)
+            out_ds.SliceLocation = "{0:.6f}".format(float(origin[2]))
+            out_ds.FrameOfReferenceUID = new_for_uid
+            _finalize_dicom_slice(
+                out_ds, u16_list[k], meta, series_uid, series_number, series_description,
+                image_type, derivation_description, k + 1,
+            )
+            dst = os.path.join(dest_dir, "IM_{0:05d}.dcm".format(k + 1))
+            out_ds.save_as(dst, write_like_original=False)
+            written.append(dst)
+
+        return {
+            "series_uid": series_uid,
+            "series_number": int(series_number),
+            "series_description": series_description,
+            "written_files": written,
+            "coverage_percent": 100.0,
+            "nonzero_voxels": nz_count,
+            "nifti_data": data,
+            "nifti_zooms": nii["zooms"],
+        }
+
+    # Default 3D source-slices mode: resample physically onto each reference DICOM slice
+    slices_f64 = []
+    total_in = 0
+    total_vox = 0
+    for _, _, _, ref_ds in ref_datasets:
+        sl, ib, tv = _resample_volume_to_dicom_slice(data, inv_affine, ref_ds, order=order)
+        slices_f64.append(sl)
+        total_in += ib
+        total_vox += tv
+
+    coverage = 100.0 * total_in / max(1, total_vox)
+    if coverage < float(min_in_bounds_percent):
+        raise RuntimeError(
+            "Output covered only {0:.1f}% of source pixels in LPS space (min {1}%).".format(
+                coverage, min_in_bounds_percent
+            )
+        )
+
+    u16_list, meta = _encode_pixels_and_window(slices_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
+    nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+    if require_nonzero_voxels and nz_count == 0:
+        raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
+
+    written = []
+    for idx, ((_, _, _, ref_ds), u16) in enumerate(zip(ref_datasets, u16_list), 1):
+        out_ds = ref_ds.copy()
+        if not require_nonzero_voxels and encoding == "label-map":
+            out_ds.ImageComments = "NONZERO_VOXELS={0}".format(nz_count)
+        _finalize_dicom_slice(
+            out_ds, u16, meta, series_uid, series_number, series_description,
+            image_type, derivation_description, idx,
+        )
+        dst = os.path.join(dest_dir, "IM_{0:05d}.dcm".format(idx))
+        out_ds.save_as(dst, write_like_original=False)
+        written.append(dst)
+
+    return {
+        "series_uid": series_uid,
+        "series_number": int(series_number),
+        "series_description": series_description,
+        "written_files": written,
+        "coverage_percent": coverage,
+        "nonzero_voxels": nz_count,
+        "nifti_data": data,
+        "nifti_zooms": nii["zooms"],
+    }
+
+
+def _draw_text(canvas, x, y, text, value=3800, scale=2):
+    cx = x
+    for ch in text.upper():
+        glyph = _FONT_5X7.get(ch, _FONT_5X7[" "])
+        for row_idx, bits in enumerate(glyph):
+            for col_idx in range(5):
+                if bits & (1 << (4 - col_idx)):
+                    y0 = y + row_idx * scale
+                    x0 = cx + col_idx * scale
+                    canvas[y0:y0 + scale, x0:x0 + scale] = value
+        cx += 6 * scale
+
+
+def _fit_panel(img_2d, size=150):
+    arr = np.asarray(img_2d, dtype=np.float64)
+    vmax = float(arr.max())
+    if vmax > 0.0:
+        arr = np.clip(arr / vmax * 3600.0, 0.0, 3600.0)
+    h, w = arr.shape
+    scale = min(float(size) / max(1, h), float(size) / max(1, w))
+    zoomed = ndimage.zoom(arr, (scale, scale), order=0)
+    panel = np.zeros((size, size), dtype=np.uint16)
+    zh, zw = zoomed.shape[:2]
+    y0 = max(0, (size - zh) // 2)
+    x0 = max(0, (size - zw) // 2)
+    panel[y0:y0 + min(zh, size), x0:x0 + min(zw, size)] = zoomed[:size, :size].astype(np.uint16)
+    return panel
+
+
+def write_burned_in_qc_report(
+    label_volume,
+    zooms,
+    reference_dicom_file,
+    dest_dir,
+    series_number,
+    series_description,
+    title_text,
+    extra_lines=None,
+):
+    """Render a 512x512 derived-pixels-only 3-view radiological QC report Classic MR DICOM."""
+    os.makedirs(dest_dir, exist_ok=True)
+    vol = np.asarray(label_volume, dtype=np.float64)
+    nx, ny, nz = vol.shape[:3]
+    nz_coords = np.argwhere(vol > 0)
+    if nz_coords.size > 0:
+        cx, cy, cz = [int(round(v)) for v in nz_coords.mean(axis=0)]
+    else:
+        cx, cy, cz = nx // 2, ny // 2, nz // 2
+
+    canvas = np.full((512, 512), 200, dtype=np.uint16)
+    _draw_text(canvas, 16, 16, title_text[:38], value=4000, scale=2)
+
+    voxel_vol_ml = float(zooms[0] * zooms[1] * zooms[2]) / 1000.0
+    nz_vox = int(np.count_nonzero(vol > 0))
+    total_ml = nz_vox * voxel_vol_ml
+    uniq = sorted(int(v) for v in np.unique(np.rint(vol)) if int(v) > 0)
+
+    _draw_text(canvas, 16, 46, "NONZERO VOXELS: {0}  VOL: {1:.2f} ML".format(nz_vox, total_ml), value=3400, scale=1)
+    _draw_text(canvas, 16, 62, "DISTINCT LABELS: {0}  GRID: {1}X{2}X{3}".format(len(uniq), nx, ny, nz), value=3400, scale=1)
+
+    # 3 orthogonal views of derived labels (zero source MR pixels)
+    ax_img = np.rot90(vol[:, :, max(0, min(nz - 1, cz))])
+    cor_img = np.rot90(vol[:, max(0, min(ny - 1, cy)), :])
+    sag_img = np.rot90(vol[max(0, min(nx - 1, cx)), :, :])
+
+    panels = [("AXIAL", ax_img), ("CORONAL", cor_img), ("SAGITTAL", sag_img)]
+    for idx, (lbl, pimg) in enumerate(panels):
+        px = 14 + idx * 164
+        py = 110
+        _draw_text(canvas, px + 36, py - 16, lbl, value=3800, scale=1)
+        canvas[py:py + 150, px:px + 150] = _fit_panel(pimg, size=150)
+
+    y_line = 290
+    lines = list(extra_lines or [])
+    if not lines:
+        lines.append("DERIVED SEGMENTATION QC SUMMARY (NO SOURCE PIXELS)")
+        for lbl_id in uniq[:8]:
+            cnt = int(np.count_nonzero(np.rint(vol) == lbl_id))
+            lines.append("LABEL {0:3d}: {1:7d} VOX ({2:6.2f} ML)".format(lbl_id, cnt, cnt * voxel_vol_ml))
+    for ln in lines[:12]:
+        _draw_text(canvas, 16, y_line, ln[:78], value=3500, scale=1)
+        y_line += 16
+
+    ref_ds = pydicom.dcmread(reference_dicom_file)
+    out_ds = ref_ds.copy()
+    series_uid = generate_uid()
+    meta = {
+        "BitsAllocated": 16,
+        "BitsStored": 12,
+        "HighBit": 11,
+        "PixelRepresentation": 0,
+        "RescaleSlope": None,
+        "RescaleIntercept": None,
+        "RescaleType": None,
+        "WindowCenter": "2048",
+        "WindowWidth": "4095",
+    }
+    out_ds.BurnedInAnnotation = "YES"
+    out_ds.PixelSpacing = ["1.0", "1.0"]
+    out_ds.SliceThickness = "1.0"
+    _finalize_dicom_slice(
+        out_ds,
+        canvas,
+        meta,
+        series_uid,
+        series_number,
+        series_description,
+        "DERIVED\\SECONDARY\\OTHER\\QC_REPORT",
+        "Derived-pixels-only 512x512 Neurodesk QC summary",
+        1,
+    )
+    dst = os.path.join(dest_dir, "QC_00001.dcm")
+    out_ds.save_as(dst, write_like_original=False)
+    return {
+        "series_uid": series_uid,
+        "series_number": int(series_number),
+        "series_description": series_description,
+        "written_files": [dst],
+    }
