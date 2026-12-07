@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir numpy scipy pydicom
+
+      - name: Syntax check all Python modules
+        run: python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py tests/*.py
+
+      - name: Run unit tests (manifests, tomllib parity, NIfTI/DICOM, QC report)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke-test offline bundle packager (probe)
+        run: python3 scripts/package_offline_bundle.py --app probe --tag ci --out-dir dist/ci

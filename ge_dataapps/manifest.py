@@ -121,7 +121,7 @@ def bundle_dir_for(app_id, bundles_dir=None):
     return os.path.join(bundles_dir or BUNDLES_DIR, app_id)
 
 
-def find_asset_path(manifest, asset_id, bundles_dir=None):
+def find_asset_path(manifest, asset_id, bundles_dir=None, include_system_fallbacks=True):
     asset = next((a for a in manifest.get("assets", []) if a.get("id") == asset_id), None)
     if asset is None:
         raise KeyError("Asset '{0}' not declared in manifest '{1}'".format(asset_id, manifest["id"]))
@@ -134,23 +134,28 @@ def find_asset_path(manifest, asset_id, bundles_dir=None):
     ]
     # System fallbacks for shared binaries (dcm2niix, qsmxt)
     base_name = os.path.basename(rel)
-    if asset_id == "dcm2niix":
-        candidates.extend([
-            "/usr/local/bin/dcm2niix",
-            "/export/home/sdc/.qsmxt/bin/dcm2niix",
-            os.path.expanduser("~/.qsmxt/bin/dcm2niix"),
-        ])
-    elif asset_id == "qsmxt":
-        candidates.extend([
-            "/usr/local/bin/qsmxt",
-            os.path.expanduser("~/.local/bin/qsmxt"),
-        ])
+    if include_system_fallbacks:
+        if asset_id == "dcm2niix":
+            candidates.extend([
+                "/usr/local/bin/dcm2niix",
+                "/export/home/sdc/.qsmxt/bin/dcm2niix",
+                os.path.expanduser("~/.qsmxt/bin/dcm2niix"),
+            ])
+        elif asset_id == "qsmxt":
+            candidates.extend([
+                "/usr/local/bin/qsmxt",
+                os.path.expanduser("~/.local/bin/qsmxt"),
+            ])
 
     for cand in candidates:
         if cand and os.path.isfile(cand):
             return cand
 
-    which_hit = shutil.which(base_name) if asset_id in ("dcm2niix", "qsmxt") else None
+    which_hit = (
+        shutil.which(base_name)
+        if include_system_fallbacks and asset_id in ("dcm2niix", "qsmxt")
+        else None
+    )
     if which_hit:
         return which_hit
     return None
@@ -167,7 +172,7 @@ def _sha256_file(path):
     return h.hexdigest().lower()
 
 
-def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, log_cb=None):
+def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, self_contained=False, log_cb=None):
     """Download, verify SHA-256, and stage all assets for an app into bundles/<app_id>."""
     manifest = load_manifest(app_id, apps_dir=apps_dir)
     bdir = bundle_dir_for(app_id, bundles_dir=bundles_dir)
@@ -186,10 +191,22 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, log_cb=
         expected_archive_sha = (asset.get("archive_sha256") or "").lower()
         expected_file_sha = (asset.get("file_sha256") or "").lower()
 
-        # Skip dcm2niix / qsmxt download if already installed system-wide and not forced
-        existing = find_asset_path(manifest, aid, bundles_dir=bundles_dir)
+        # Skip download if already staged locally (or system-wide when not building self-contained offline bundle)
+        existing = find_asset_path(
+            manifest,
+            aid,
+            bundles_dir=bundles_dir,
+            include_system_fallbacks=(not self_contained),
+        )
         if existing and not force:
-            _log("  [{0}] asset '{1}' already present at {2}".format(app_id, aid, existing))
+            if self_contained and not os.path.abspath(existing).startswith(os.path.abspath(bdir) + os.sep):
+                # Local sidecar in apps/<app_id>/ — copy into bundle too so bundle is standalone
+                dst = os.path.join(bdir, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(existing, dst)
+                _log("  [{0}] copied sidecar '{1}' -> {2}".format(app_id, aid, dst))
+            else:
+                _log("  [{0}] asset '{1}' already present at {2}".format(app_id, aid, existing))
             continue
 
         # Local sidecar asset in apps/<app_id>/
@@ -239,17 +256,22 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, log_cb=
                 if os.path.dirname(rel):
                     if os.path.isdir(target_dir):
                         shutil.rmtree(target_dir)
-                    shutil.copytree(src_root, target_dir)
+                    shutil.copytree(src_root, target_dir, symlinks=True)
                 else:
                     for item in os.listdir(src_root):
                         s = os.path.join(src_root, item)
                         d = os.path.join(bdir, item)
-                        if os.path.isdir(s):
+                        if os.path.isdir(s) and not os.path.islink(s):
                             if os.path.isdir(d):
                                 shutil.rmtree(d)
-                            shutil.copytree(s, d)
+                            shutil.copytree(s, d, symlinks=True)
                         else:
-                            shutil.copy2(s, d)
+                            if os.path.lexists(d):
+                                os.unlink(d)
+                            if os.path.islink(s):
+                                os.symlink(os.readlink(s), d)
+                            else:
+                                shutil.copy2(s, d)
             elif fname.endswith(".zip"):
                 ext_dir = os.path.join(tmp_dir, "extracted")
                 os.makedirs(ext_dir, exist_ok=True)
@@ -288,12 +310,30 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, log_cb=
 
 
 def run_self_check(app_id, bundles_dir=None, apps_dir=None):
-    """Run the app's declared [self_check] command if present."""
+    """Run the app's declared [self_check] command (and verify pinned file_sha256 assets)."""
     manifest = load_manifest(app_id, apps_dir=apps_dir)
+    for asset in manifest.get("assets", []):
+        exp_fsha = (asset.get("file_sha256") or "").lower()
+        if exp_fsha:
+            p = find_asset_path(manifest, asset["id"], bundles_dir=bundles_dir)
+            if not p or not os.path.isfile(p):
+                return {
+                    "app_id": app_id,
+                    "ok": False,
+                    "output": "Missing required asset '{0}' ({1})".format(asset["id"], asset["relative_path"]),
+                }
+            got = _sha256_file(p)
+            if got != exp_fsha:
+                return {
+                    "app_id": app_id,
+                    "ok": False,
+                    "output": "SHA-256 mismatch for '{0}': expected {1}, got {2}".format(asset["id"], exp_fsha, got),
+                }
+
     sc = manifest.get("self_check", {})
     cmd_rel = sc.get("command")
     if not cmd_rel:
-        return {"app_id": app_id, "ok": True, "output": "No external CLI self-check required."}
+        return {"app_id": app_id, "ok": True, "output": "Asset integrity verified (no external CLI self-check required)."}
 
     # Resolve command path via bundle dir or system PATH
     bdir = bundle_dir_for(app_id, bundles_dir=bundles_dir)

@@ -50,6 +50,24 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ## Installation on GE SIGNAWorks (MR31.0 / SignaWorksSDK VM)
 
+### Option A: Air-Gapped / Offline Installation (Recommended for Clinical & Research Scanners)
+
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+
+```bash
+# 1. Verify archive integrity
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz.sha256
+
+# 2. Extract and run the offline installer (as root, zero internet required)
+tar -xzf neurodesk-gedataapps-<app>-v0.1.0-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.0-linux-x64
+sudo ./install.sh
+```
+
+Installing multiple per-app bundles on the same GE host safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs an offline `--self-check`.
+
+### Option B: Developer Source Install (Online GE VM)
+
 ```bash
 # As root inside the GE VM (sync repo to /media/sf_workspace/gedataapps first):
 /media/sf_workspace/gedataapps/scripts/install_on_ge_vm.sh \

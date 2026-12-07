@@ -8,7 +8,6 @@ import os
 import sys
 
 from . import __version__, ge_db, manifest as manifest_mod
-from .engines import run_app
 
 
 def _parse_kv_list(items):
@@ -170,6 +169,8 @@ def main(argv=None):
     resolved_opts = manifest_mod.resolve_options(m, opt_overrides)
 
     exam_info, role_map = _resolve_exam_and_roles(m, args)
+    from .engines import run_app
+
     res = run_app(
         manifest=m,
         exam_info=exam_info,

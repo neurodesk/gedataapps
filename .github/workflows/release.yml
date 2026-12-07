@@ -1,0 +1,257 @@
+name: Release Offline Bundles
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0); leave empty to build and verify without publishing'
+        required: false
+        default: ''
+      upload_artifacts:
+        description: 'Upload verified dry-run tarballs as workflow artifacts (ignored when publishing a tag, which always uploads)'
+        type: boolean
+        required: false
+        default: false
+      apps:
+        description: 'Dry-run only: comma-separated app IDs to build and verify (empty = all 15); refused when publishing a tag'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-target:
+    runs-on: ubuntu-latest
+    outputs:
+      publish_tag: ${{ steps.resolve.outputs.publish_tag }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      bundle_tag: ${{ steps.resolve.outputs.bundle_tag }}
+      matrix_apps: ${{ steps.resolve.outputs.matrix_apps }}
+      selected_apps: ${{ steps.resolve.outputs.selected_apps }}
+    steps:
+      - name: Resolve and validate release target tag & app matrix
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_APPS: ${{ inputs.apps }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ -n "${INPUT_TAG}" ] && [ "${INPUT_TAG}" != "${GITHUB_REF_NAME}" ]; then
+              echo "Refusing conflicting workflow_dispatch inputs.tag='${INPUT_TAG}' while running on tag ref '${GITHUB_REF_NAME}'" >&2
+              exit 1
+            fi
+            PUBLISH_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            PUBLISH_TAG="${INPUT_TAG}"
+          else
+            PUBLISH_TAG=""
+          fi
+
+          if [ -n "${PUBLISH_TAG}" ]; then
+            if ! [[ "${PUBLISH_TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+              echo "Invalid release tag format: ${PUBLISH_TAG}" >&2
+              exit 1
+            fi
+            CHECKOUT_REF="refs/tags/${PUBLISH_TAG}"
+            BUNDLE_TAG="${PUBLISH_TAG}"
+          else
+            CHECKOUT_REF=""
+            BUNDLE_TAG="dev"
+          fi
+
+          ALL_APPS=(bison brain-extraction brainchop degibbs dwidenoise flames musclemap n4 probe qiba-msk qsmxt synthseg synthsr totalsegmentator tumour-report)
+          TRIMMED_APPS="$(printf '%s' "${INPUT_APPS}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          SELECTED_APPS=""
+          TARGET_APPS=("${ALL_APPS[@]}")
+
+          if [ -n "${TRIMMED_APPS}" ]; then
+            if [ -n "${PUBLISH_TAG}" ]; then
+              echo "Refusing partial inputs.apps filter when publishing release tag '${PUBLISH_TAG}' (releases must build all 15 apps)" >&2
+              exit 1
+            fi
+            IFS=',' read -ra RAW_TOKENS <<< "${TRIMMED_APPS}"
+            TARGET_APPS=()
+            for tok in "${RAW_TOKENS[@]}"; do
+              app="$(printf '%s' "${tok}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              found=0
+              for allowed in "${ALL_APPS[@]}"; do
+                if [ "${app}" = "${allowed}" ]; then
+                  found=1
+                  break
+                fi
+              done
+              if [ "${found}" -ne 1 ]; then
+                echo "Unknown app '${app}' in inputs.apps" >&2
+                exit 1
+              fi
+              TARGET_APPS+=("${app}")
+            done
+            SELECTED_APPS="$(IFS=','; echo "${TARGET_APPS[*]}")"
+          fi
+
+          MATRIX_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${TARGET_APPS[@]}")"
+          echo "publish_tag=${PUBLISH_TAG}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "bundle_tag=${BUNDLE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "selected_apps=${SELECTED_APPS}" >> "$GITHUB_OUTPUT"
+          echo "matrix_apps=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+
+  verify-source:
+    needs: resolve-target
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir numpy scipy pydicom
+
+      - name: Syntax check & full unit test suite
+        run: |
+          python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
+
+  build-and-verify:
+    needs: [resolve-target, verify-source]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.resolve-target.outputs.matrix_apps) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build & verify offline linux-x64 bundle (${{ matrix.app }})
+        run: |
+          python3 scripts/package_offline_bundle.py \
+            --app "${{ matrix.app }}" \
+            --tag "${{ needs.resolve-target.outputs.bundle_tag }}" \
+            --out-dir dist/release
+
+      - name: Upload verified bundle artifact (${{ matrix.app }})
+        if: needs.resolve-target.outputs.publish_tag != '' || inputs.upload_artifacts == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.app }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs: [resolve-target, verify-source, build-and-verify]
+    if: needs.resolve-target.outputs.publish_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Download all 15 verified offline bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: release-bundles
+          merge-multiple: true
+
+      - name: Verify commit SHAs, all 15 apps, SHA-256 sidecars, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_TAG: ${{ needs.resolve-target.outputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${PUBLISH_TAG}"
+          TAG_SHA="$(git rev-parse HEAD)"
+
+          python3 - "${TAG}" "${TAG_SHA}" << 'PY'
+          import json, os, sys
+
+          tag, expected_sha = sys.argv[1], sys.argv[2]
+          expected_apps = [
+              "bison", "brain-extraction", "brainchop", "degibbs", "dwidenoise",
+              "flames", "musclemap", "n4", "probe", "qiba-msk", "qsmxt",
+              "synthseg", "synthsr", "totalsegmentator", "tumour-report",
+          ]
+          rows = []
+          for app in expected_apps:
+              mp = os.path.join("release-bundles", f"BUNDLE-METADATA-{app}.json")
+              if not os.path.isfile(mp):
+                  raise SystemExit(f"Missing metadata for app '{app}': {mp}")
+              with open(mp, "r", encoding="utf-8") as fh:
+                  meta = json.load(fh)
+              if meta.get("release_tag") != tag or meta.get("commit_sha") != expected_sha:
+                  raise SystemExit(
+                      f"Metadata mismatch for {app}: tag={meta.get('release_tag')} sha={meta.get('commit_sha')} "
+                      f"(expected tag={tag} sha={expected_sha})"
+                  )
+              tar_path = os.path.join("release-bundles", meta["archive_name"])
+              sha_path = tar_path + ".sha256"
+              if not os.path.isfile(tar_path) or not os.path.isfile(sha_path):
+                  raise SystemExit(f"Missing release asset or sha256 sidecar for {app}")
+              size_mib = meta["archive_size_bytes"] / (1024.0 * 1024.0)
+              rows.append((app, meta["ge_app_name"], meta["description"], meta["archive_name"], size_mib))
+
+          lines = [
+              f"## Neurodesk GE SIGNAWorks Data Apps {tag}",
+              "",
+              "Self-contained offline `linux-x64.tar.gz` bundles (plus `.sha256` checksums) for all **15 MRI processing applications**, ready for air-gapped GE SIGNAWorks (MR31.0 / Nuevo) workstations with **zero internet access**.",
+              "",
+              "### Offline Installation on an Air-Gapped GE Scanner / Workstation",
+              "```bash",
+              "# 1. Copy the desired .tar.gz and .tar.gz.sha256 to the GE workstation, then verify:",
+              f"sha256sum -c neurodesk-gedataapps-<app>-{tag}-linux-x64.tar.gz.sha256",
+              "",
+              "# 2. Extract and run the self-contained offline installer (as root):",
+              f"tar -xzf neurodesk-gedataapps-<app>-{tag}-linux-x64.tar.gz",
+              f"cd neurodesk-gedataapps-<app>-{tag}-linux-x64",
+              "sudo ./install.sh",
+              "```",
+              "Multiple per-app bundles can be installed onto the same GE host; `install.sh` safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers both **Neurodesk Apps** and the individual app in GE Nuevo Browser, and runs an offline `--self-check`.",
+              "",
+              "### Included Offline Bundles (15 Apps)",
+              "",
+              "| App ID | GE App Name | Description | Archive | Size |",
+              "|---|---|---|---|---|",
+          ]
+          for app, ge_name, desc, archive, size_mib in rows:
+              lines.append(f"| `{app}` | **{ge_name}** | {desc} | `{archive}` | {size_mib:.1f} MiB |")
+
+          with open("release-notes.md", "w", encoding="utf-8", newline="\n") as fh:
+              fh.write("\n".join(lines) + "\n")
+          print(f"Verified metadata for all {len(rows)} apps (tag={tag}, sha={expected_sha[:12]}).")
+          PY
+
+          (cd release-bundles && sha256sum -c ./*.sha256)
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; refusing to overwrite published release assets" >&2
+            exit 1
+          fi
+
+          gh release create "$TAG" \
+            release-bundles/*.tar.gz \
+            release-bundles/*.tar.gz.sha256 \
+            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Neurodesk GE Data Apps $TAG" \
+            --notes-file release-notes.md
