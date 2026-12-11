@@ -18,7 +18,7 @@ Every app reads DICOM series strictly **read-only** from the GE Image Database (
 | `n4` | **N4** | `webapp` (WASM) | Any 3D MR | Bias-Corrected Volume | N4ITK MRI bias field inhomogeneity correction (WASM) |
 | `probe` | **Neurodesk Probe** | `probe` (Pure Python) | Exam / Series | De-identified JSON report | GE DICOM header, geometry, and private-tag inspector |
 | `qiba-msk` | **QIBA MSK** | `qiba-msk` (DOSMA ONNX) | DESS + MAPSS T1rho (+ T2) | Cartilage Labels, T1rho/T2 Maps, QC Report | Knee cartilage segmentation & MAPSS T1rho/T2 relaxometry |
-| `qsmxt` | **QSMxT** | `qsmxt` (Native CLI) | Magnitude + Phase GRE | QSM Susceptibility Map (ppb) | Quantitative Susceptibility Mapping (`rts`, `ilsqr`, `tv`, `tkd`, `star`, `medi`, `tgv`) |
+| `qsmxt` | **QSMxT** | `qsmxt` (Native CLI) | Magnitude + Phase or Real + Imaginary GRE / GE SWAN | QSM Susceptibility Map (ppb) | Quantitative Susceptibility Mapping (`rts`, `ilsqr`, `tv`, `tkd`, `star`, `medi`, `tgv`) |
 | `synthseg` | **SynthSeg** | `webapp` (ONNX) | Any 3D Brain MR | SynthSeg Labels | Whole-brain MRI segmentation (SynthSeg 2.0) |
 | `synthsr` | **SynthSR** | `webapp` (ONNX) | Any Brain MR | 1mm Isotropic T1w (`nifti-grid`) | 1 mm isotropic synthetic T1w super-resolution |
 | `totalsegmentator` | **TotalSegmentator** | `webapp` (ONNX) | Body / Brain MR | MR Structures Labels | Whole-body & abdominal MRI segmentation |
@@ -53,15 +53,15 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ### Option A: Self-Contained Bundle Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.2-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.2-linux-x64.tar.gz.sha256
 
 # 2. Extract and run the installer (as root)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.1-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.1-linux-x64
+tar -xzf neurodesk-gedataapps-<app>-v0.1.2-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.2-linux-x64
 sudo ./install.sh
 ```
 
@@ -109,7 +109,7 @@ Installing multiple per-app bundles on the same GE host safely merges each app i
 # Run Brain Extraction (BET or SynthStrip) — writes both skull-stripped volume & binary mask
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app brain-extraction --exam 1 --series 5 --opt method=bet
 
-# Run QSMxT on Exam 1 (auto-detecting Magnitude & Phase)
+# Run QSMxT on Exam 1 (auto-detecting Magnitude & Phase or GE SWAN Real & Imaginary pairs)
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app qsmxt --exam 1 --opt qsm_algorithm=rts --opt fft_padding=true
 
 # Run de-identified GE DICOM probe on Exam 1

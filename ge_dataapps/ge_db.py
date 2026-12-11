@@ -121,8 +121,82 @@ def list_exams():
     return exams
 
 
-def _classify_series_role(image_type, series_desc, sample_dicom_path=None):
-    """Classify a series for quick UI display ('magnitude', 'phase', 'derived', 'mr', etc.)."""
+def _inspect_dicom_component(ds):
+    """Identify MR signal component ('magnitude', 'phase', 'real', 'imaginary') from a DICOM header."""
+    img_type = [str(x).strip().upper() for x in getattr(ds, "ImageType", [])]
+    if "R" in img_type or "REAL" in img_type:
+        return "real"
+    if "I" in img_type or "IMAGINARY" in img_type:
+        return "imaginary"
+    if "P" in img_type or "PHASE" in img_type or "PHASE MAP" in img_type:
+        return "phase"
+    if "M" in img_type or "MAGNITUDE" in img_type:
+        return "magnitude"
+
+    # GE private tag (0043,102F) Image Type: 0=Magnitude, 1=Phase, 2=Real, 3=Imaginary
+    ge_img_type = ds.get((0x0043, 0x102F), None)
+    if ge_img_type is not None:
+        val = ge_img_type.value
+        if isinstance(val, bytes) and len(val) >= 2:
+            val = int.from_bytes(val[:2], byteorder="little")
+        ge_code = int(val)
+        if ge_code == 0:
+            return "magnitude"
+        if ge_code == 1:
+            return "phase"
+        if ge_code == 2:
+            return "real"
+        if ge_code == 3:
+            return "imaginary"
+    return None
+
+
+def _sample_pool_files(pool_dir, max_samples=12):
+    """Select a small representative sample of DICOM paths from a GE pool directory.
+
+    Samples both leading slices (detects interleaved GE SWAN M/R/I series) and
+    evenly spaced slices across the directory (detects block-ordered series).
+    """
+    if not pool_dir or not os.path.isdir(pool_dir):
+        return []
+    files = []
+    for name in sorted(os.listdir(pool_dir)):
+        fp = os.path.join(pool_dir, name)
+        if os.path.isfile(fp):
+            files.append(fp)
+    n = len(files)
+    if n <= max_samples:
+        return files
+
+    idxs = [0, 1, 2, 3]
+    rem = max(1, max_samples - len(idxs))
+    for k in range(1, rem + 1):
+        idx = int(round((n - 1) * float(k) / float(rem)))
+        if idx not in idxs:
+            idxs.append(idx)
+    return [files[i] for i in sorted(set(idxs)) if 0 <= i < n]
+
+
+def _detect_series_components(sample_paths):
+    """Return sorted list of detected MR signal components across sampled DICOM slices."""
+    if pydicom is None or not sample_paths:
+        return []
+    parts = set()
+    for fp in sample_paths:
+        if not fp or not os.path.isfile(fp):
+            continue
+        try:
+            ds = pydicom.dcmread(fp, stop_before_pixels=True)
+            comp = _inspect_dicom_component(ds)
+            if comp:
+                parts.add(comp)
+        except Exception:
+            continue
+    return sorted(parts)
+
+
+def _classify_series_role(image_type, series_desc, sample_dicom_path=None, sample_dicom_paths=None):
+    """Classify a series for quick UI display ('magnitude', 'phase', 'real', 'imaginary', 'complex', 'derived', 'mr', etc.)."""
     desc_l = (series_desc or "").lower()
     it_tokens = [t.strip().upper() for t in (image_type or "").replace("/", "\\").split("\\") if t.strip()]
 
@@ -137,33 +211,30 @@ def _classify_series_role(image_type, series_desc, sample_dicom_path=None):
             return "qsm"
         return "derived"
 
+    paths = list(sample_dicom_paths) if sample_dicom_paths else ([sample_dicom_path] if sample_dicom_path else [])
+    components = _detect_series_components(paths)
+    if components:
+        comp_set = set(components)
+        if ("real" in comp_set and "imaginary" in comp_set) or ("magnitude" in comp_set and "phase" in comp_set):
+            return "complex"
+        if len(comp_set) == 1:
+            return components[0]
+
+    if "R" in it_tokens or "REAL" in it_tokens:
+        return "real"
+    if "I" in it_tokens or "IMAGINARY" in it_tokens:
+        return "imaginary"
     if "P" in it_tokens or "PHASE" in it_tokens or "PHASE MAP" in it_tokens:
         return "phase"
     if "M" in it_tokens or "MAGNITUDE" in it_tokens:
         return "magnitude"
 
-    if pydicom is not None and sample_dicom_path and os.path.isfile(sample_dicom_path):
-        try:
-            ds = pydicom.dcmread(sample_dicom_path, stop_before_pixels=True)
-            img_type = [str(x).upper() for x in getattr(ds, "ImageType", [])]
-            if "P" in img_type or "PHASE" in img_type:
-                return "phase"
-            if "M" in img_type or "MAGNITUDE" in img_type:
-                return "magnitude"
-            ge_img_type = ds.get((0x0043, 0x102F), None)
-            if ge_img_type is not None:
-                val = ge_img_type.value
-                if isinstance(val, bytes) and len(val) >= 2:
-                    val = int.from_bytes(val[:2], byteorder="little")
-                if int(val) == 0:
-                    return "magnitude"
-                if int(val) == 1:
-                    return "phase"
-        except Exception:
-            pass
-
     if any(k in desc_l for k in ("phase", "_phs", " phs", "_p_")):
         return "phase"
+    if any(k in desc_l for k in ("imaginary", "_imag", " imag", "_im_")):
+        return "imaginary"
+    if any(k in desc_l for k in ("_real", " real", "_re_")) or desc_l.startswith("real"):
+        return "real"
     if any(k in desc_l for k in ("mag", "_m_", "magnitude")):
         return "magnitude"
     if "flair" in desc_l or "dark_fluid" in desc_l or "dark-fluid" in desc_l:
@@ -221,14 +292,15 @@ def list_series(exam_id):
         }
         pool_dir = get_series_pool_dir(item["patient_id"], item["exam_id"], item["image_set_id"])
         item["pool_dir"] = pool_dir
-        sample_path = None
-        if os.path.isdir(pool_dir):
-            for e in sorted(os.listdir(pool_dir)):
-                fp = os.path.join(pool_dir, e)
-                if os.path.isfile(fp):
-                    sample_path = fp
-                    break
-        item["role"] = _classify_series_role(item["image_type"], item["series_description"], sample_path)
+        sample_paths = _sample_pool_files(pool_dir)
+        components = _detect_series_components(sample_paths)
+        if components:
+            item["components"] = components
+        item["role"] = _classify_series_role(
+            item["image_type"],
+            item["series_description"],
+            sample_dicom_paths=sample_paths,
+        )
         series_list.append(item)
     return series_list
 
@@ -399,12 +471,12 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
     assigned = {}
     used_ids = set()
 
-    # Special fast-path for QSMxT magnitude + phase pairing
+    # Special fast-path for QSMxT (supports Mag+Phase, Real+Imag, and combined GE SWAN/Complex series)
     role_ids = [r["id"] for r in roles]
     if "magnitude" in role_ids and "phase" in role_ids:
-        mag, phs = auto_select_mag_phase(series_list, preferred)
-        assigned["magnitude"] = mag
-        assigned["phase"] = phs
+        qsm_map = auto_select_qsm_roles(series_list, preferred)
+        for rid in role_ids:
+            assigned[rid] = qsm_map.get(rid)
         return assigned
 
     for role in roles:
@@ -418,8 +490,8 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
                 return -1000
             desc = (s.get("series_description") or "").lower()
             srole = (s.get("role") or "").lower()
-            # Exclude phase images for structural/intensity apps unless explicitly requested
-            if srole == "phase" and rid not in ("phase",):
+            # Exclude phase/real/imaginary images for structural/intensity apps unless explicitly requested
+            if srole in ("phase", "real", "imaginary") and rid not in ("phase", "real", "imaginary"):
                 return -500
             if any(ex in desc for ex in excludes):
                 return -200
@@ -451,35 +523,87 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
     return assigned
 
 
+def _pick_series(candidates, preferred_set):
+    if not candidates:
+        return None
+    for c in candidates:
+        if c["image_set_id"] in preferred_set:
+            return c
+    return candidates[0]
+
+
+def _pair_by_desc_and_count(primary, others, preferred_set):
+    chosen = _pick_series(others, preferred_set)
+    if primary and len(others) > 1 and (not chosen or chosen["image_set_id"] not in preferred_set):
+        for cand in others:
+            if (
+                cand.get("series_description") == primary.get("series_description")
+                and cand.get("image_count") == primary.get("image_count")
+            ):
+                return cand
+    return chosen
+
+
 def auto_select_mag_phase(series_list, preferred_series_ids=None):
     """Choose best (mag_series, phase_series) pair from an exam's series list."""
     preferred = set(preferred_series_ids or [])
     mags = [s for s in series_list if s.get("role") == "magnitude"]
     phases = [s for s in series_list if s.get("role") == "phase"]
 
-    def _pick(candidates):
-        if not candidates:
-            return None
-        for c in candidates:
-            if c["image_set_id"] in preferred:
-                return c
-        return candidates[0]
-
-    mag = _pick(mags)
-    phase = _pick(phases)
-
-    if mag and len(phases) > 1 and (not phase or phase["image_set_id"] not in preferred):
-        for p in phases:
-            if p["series_description"] == mag["series_description"] and p["image_count"] == mag["image_count"]:
-                phase = p
-                break
-    elif phase and len(mags) > 1 and (not mag or mag["image_set_id"] not in preferred):
-        for m in mags:
-            if m["series_description"] == phase["series_description"] and m["image_count"] == phase["image_count"]:
-                mag = m
-                break
+    mag = _pick_series(mags, preferred)
+    phase = _pair_by_desc_and_count(mag, phases, preferred)
+    if phase and not (mag and mag["image_set_id"] in preferred):
+        mag = _pair_by_desc_and_count(phase, mags, preferred) or mag
 
     return mag, phase
+
+
+def auto_select_qsm_roles(series_list, preferred_series_ids=None):
+    """Choose best QSMxT input role mapping across Mag+Phase, Real+Imag, or combined GE SWAN/Complex series."""
+    preferred = set(preferred_series_ids or [])
+    complexes = [s for s in series_list if s.get("role") == "complex"]
+    mags = [s for s in series_list if s.get("role") == "magnitude"]
+    phases = [s for s in series_list if s.get("role") == "phase"]
+    reals = [s for s in series_list if s.get("role") == "real"]
+    imags = [s for s in series_list if s.get("role") == "imaginary"]
+
+    pref_complex = next((s for s in complexes if s["image_set_id"] in preferred), None)
+    pref_ri = any(s["image_set_id"] in preferred for s in reals + imags)
+    pref_mp = any(s["image_set_id"] in preferred for s in phases)
+
+    # 1. User explicitly selected a combined complex series (e.g., GE SWAN Mag+Real+Imag)
+    if pref_complex is not None:
+        return {"magnitude": pref_complex, "phase": None, "real": None, "imaginary": None}
+
+    # 2. Separate Real + Imaginary pair (preferred by selection, or when no Mag+Phase pair exists)
+    if reals and imags and (pref_ri or not (mags and phases)):
+        real_s = _pick_series(reals, preferred)
+        imag_s = _pair_by_desc_and_count(real_s, imags, preferred)
+        if imag_s and not (real_s and real_s["image_set_id"] in preferred):
+            real_s = _pair_by_desc_and_count(imag_s, reals, preferred) or real_s
+        # Optional matching magnitude series if same image_count or explicitly preferred
+        matched_mag = next((m for m in mags if m["image_set_id"] in preferred), None)
+        if matched_mag is None and real_s is not None:
+            matched_mag = next(
+                (m for m in mags if m.get("image_count") == real_s.get("image_count")),
+                None,
+            )
+        return {"magnitude": matched_mag, "phase": None, "real": real_s, "imaginary": imag_s}
+
+    # 3. Standard separate Magnitude + Phase pair
+    if mags and phases and (pref_mp or not complexes):
+        mag, phs = auto_select_mag_phase(series_list, preferred)
+        return {"magnitude": mag, "phase": phs, "real": None, "imaginary": None}
+
+    # 4. Combined single-series GE SWAN / Complex series (Mag+Real+Imag, Real+Imag, or Mag+Phase)
+    if complexes:
+        return {"magnitude": complexes[0], "phase": None, "real": None, "imaginary": None}
+
+    # 5. Partial fallback
+    mag, phs = auto_select_mag_phase(series_list, preferred)
+    real_s = _pick_series(reals, preferred)
+    imag_s = _pick_series(imags, preferred)
+    return {"magnitude": mag, "phase": phs, "real": real_s, "imaginary": imag_s}
 
 
 def next_series_number(series_list, base=900):

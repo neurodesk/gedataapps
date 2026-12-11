@@ -1,29 +1,41 @@
 id = "qsmxt"
-version = "0.1.0"
+version = "0.1.1"
 runtime_tier = "native-cli"
 
 [ge]
 app_name = "QSMxT"
-description = "Quantitative Susceptibility Mapping (Magnitude + Phase)"
+description = "Quantitative Susceptibility Mapping (Magnitude+Phase or Real+Imaginary)"
 mode = "FLOAT"
 selection = "SELECTED"
 instances = "ONE_INST_ONLY"
 
 [inputs]
-min_series = 2
-max_series = 2
+min_series = 1
+max_series = 3
 allow_enhanced_mr = false
 
 [[inputs.roles]]
 id = "magnitude"
-required = true
-description_hints = ["mag", "qsm", "swan", "gre", "t2star"]
+required = false
+description_hints = ["mag", "qsm", "swan", "gre", "t2star", "complex"]
 min_contrasts = 1
 
 [[inputs.roles]]
 id = "phase"
-required = true
+required = false
 description_hints = ["phase", "phs", "qsm", "swan", "gre"]
+min_contrasts = 1
+
+[[inputs.roles]]
+id = "real"
+required = false
+description_hints = ["real", "re", "qsm", "swan", "gre"]
+min_contrasts = 1
+
+[[inputs.roles]]
+id = "imaginary"
+required = false
+description_hints = ["imag", "imaginary", "im", "qsm", "swan", "gre"]
 min_contrasts = 1
 
 [self_check]

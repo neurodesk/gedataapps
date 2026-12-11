@@ -123,6 +123,48 @@ class TestManifests(unittest.TestCase):
         qsm_roles = ge_db.auto_assign_roles(qsm, synthetic_series)
         self.assertEqual(qsm_roles["magnitude"]["image_set_id"], 1)
         self.assertEqual(qsm_roles["phase"]["image_set_id"], 2)
+        self.assertIsNone(qsm_roles["real"])
+        self.assertIsNone(qsm_roles["imaginary"])
+
+        # QSMxT on a single combined GE SWAN complex series (Mag+Real+Imag in one series)
+        ge_swan_series = [
+            {
+                "image_set_id": 9,
+                "dcm_series_id": "5",
+                "series_description": "QSM Ax SWAN",
+                "role": "complex",
+                "components": ["imaginary", "magnitude", "real"],
+                "image_count": 4608,
+            }
+        ]
+        swan_roles = ge_db.auto_assign_roles(qsm, ge_swan_series)
+        self.assertEqual(swan_roles["magnitude"]["image_set_id"], 9)
+        self.assertIsNone(swan_roles["phase"])
+        self.assertIsNone(swan_roles["real"])
+        self.assertIsNone(swan_roles["imaginary"])
+
+        # QSMxT on separate Real + Imaginary series (no Phase)
+        ge_ri_series = [
+            {
+                "image_set_id": 10,
+                "dcm_series_id": "5",
+                "series_description": "SWAN_Real",
+                "role": "real",
+                "image_count": 1536,
+            },
+            {
+                "image_set_id": 11,
+                "dcm_series_id": "6",
+                "series_description": "SWAN_Imag",
+                "role": "imaginary",
+                "image_count": 1536,
+            },
+        ]
+        ri_roles = ge_db.auto_assign_roles(qsm, ge_ri_series)
+        self.assertIsNone(ri_roles["magnitude"])
+        self.assertIsNone(ri_roles["phase"])
+        self.assertEqual(ri_roles["real"]["image_set_id"], 10)
+        self.assertEqual(ri_roles["imaginary"]["image_set_id"], 11)
 
         # BISON requires T1 and optionally matches FLAIR
         bison = mmod.load_manifest("bison")
