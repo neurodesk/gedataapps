@@ -14,7 +14,7 @@ import numpy as np
 import pydicom
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
-from .. import ge_db, manifest as manifest_mod
+from .. import ge_db, manifest as manifest_mod, nifti_dicom
 
 STAGE_PROGRESS = [
     ("Loading NIfTI metadata", 0.18, "Loading NIfTI metadata..."),
@@ -24,10 +24,16 @@ STAGE_PROGRESS = [
     ("Correcting the magnitude for inhomogeneity", 0.28, "Correcting magnitude inhomogeneity..."),
     ("Creating mask", 0.30, "Computing brain mask..."),
     ("Brain mask complete", 0.38, "Brain mask complete"),
+    ("Computing SWI", 0.40, "Computing CLEAR-SWI..."),
+    ("SWI complete", 0.42, "SWI complete"),
+    ("Computing R2*/T2* maps", 0.43, "Computing T2*/R2* maps (ARLO)..."),
+    ("T2* and R2* complete", 0.44, "T2*/R2* maps complete"),
     ("Phase unwrapping", 0.45, "Unwrapping phase (ROMEO)..."),
     ("Field map complete", 0.52, "Field map complete"),
     ("Background field removal", 0.58, "Removing background field..."),
     ("Background-field removal complete", 0.70, "Background removal complete"),
+    ("TGV-QSM reconstruction", 0.65, "Running single-step TGV-QSM..."),
+    ("TGV-QSM complete", 0.86, "TGV-QSM complete"),
     ("Dipole inversion", 0.74, "Running dipole inversion..."),
     ("Dipole inversion complete", 0.86, "Dipole inversion complete"),
     ("Exporting DICOM", 0.89, "Exporting QSM DICOMs..."),
@@ -154,7 +160,48 @@ def _write_bids_volume(src_nii, meta, ref_ds, anat_dir, stem, part_kind):
         json.dump(sc, fh, indent=2)
 
 
-def _prepare_dicoms_for_ge_db(dicom_files, dest_dir, ref_ds, series_number, series_description, log_cb=None):
+def _classify_exported_output(dir_name):
+    """Classify a QSMxT exported DICOM directory ('chimap', 'swi', 'minip', 't2starmap', 'r2starmap', 'other')."""
+    fl = os.path.basename(dir_name).lower()
+    if "minip" in fl:
+        return "minip"
+    if "swi" in fl:
+        return "swi"
+    if "t2star" in fl:
+        return "t2starmap"
+    if "r2star" in fl:
+        return "r2starmap"
+    if "chimap" in fl or "qsm" in fl:
+        return "chimap"
+    return "other"
+
+
+def _find_matching_nifti(out_dir, output_kind):
+    """Locate the unquantized float32 NIfTI produced by QSMxT for quantitative maps (T2*/R2*)."""
+    suffixes = {
+        "t2starmap": ("_t2starmap.nii", "_t2starmap.nii.gz"),
+        "r2starmap": ("_r2starmap.nii", "_r2starmap.nii.gz"),
+    }.get(output_kind)
+    if not suffixes or not out_dir or not os.path.isdir(out_dir):
+        return None
+    for root, _, files in os.walk(out_dir):
+        for fname in sorted(files):
+            fl = fname.lower()
+            if any(fl.endswith(sfx) for sfx in suffixes):
+                return os.path.join(root, fname)
+    return None
+
+
+def _prepare_dicoms_for_ge_db(
+    dicom_files,
+    dest_dir,
+    ref_ds,
+    series_number,
+    series_description,
+    log_cb=None,
+    output_kind=None,
+    source_nifti_path=None,
+):
     os.makedirs(dest_dir, exist_ok=True)
     new_series_uid = generate_uid()
     copy_attrs = [
@@ -162,13 +209,94 @@ def _prepare_dicoms_for_ge_db(dicom_files, dest_dir, ref_ds, series_number, seri
         "StudyID", "StudyDate", "StudyTime", "StudyDescription",
         "AccessionNumber", "PatientBirthDate", "PatientSex",
     ]
-    out_files = []
-    for idx, src in enumerate(dicom_files, 1):
+    kind = output_kind
+    if kind is None:
+        dl = (series_description or "").lower()
+        if "minip" in dl:
+            kind = "minip"
+        elif "swi" in dl:
+            kind = "swi"
+        elif "t2*" in dl or "t2star" in dl:
+            kind = "t2starmap"
+        elif "r2*" in dl or "r2star" in dl:
+            kind = "r2starmap"
+        elif "ppb" in dl or "chi" in dl or "suscept" in dl:
+            kind = "chimap"
+        else:
+            kind = "other"
+
+    # Pre-scan volume statistics for consistent 3D scaling/windowing of SWI, minIP, and T2*/R2* maps.
+    # For T2*/R2* maps, prefer the unquantized float32 NIfTI when available because upstream
+    # `qsmxt --export-dicom` maps [0, vol.max()] into uint16, where extreme 1/R2* background
+    # outliers (>1e5 s) can crush normal brain T2* values (0.02..0.10 s) to zero.
+    nii_vol = None
+    nii_inv_affine = None
+    if source_nifti_path and os.path.isfile(source_nifti_path) and kind in ("t2starmap", "r2starmap"):
+        try:
+            nii_info = nifti_dicom.read_nifti(source_nifti_path)
+            nii_vol = nii_info["data"]
+            if nii_vol.ndim == 4:
+                nii_vol = nii_vol[..., 0]
+            nii_inv_affine = np.linalg.inv(nii_info["affine"])
+            if log_cb:
+                log_cb("Reading unquantized float values for {0} from {1}".format(kind, os.path.basename(source_nifti_path)))
+        except Exception:
+            nii_vol = None
+            nii_inv_affine = None
+
+    datasets = []
+    rescaled_slices = []
+    for src in dicom_files:
         ds = pydicom.dcmread(src)
+        datasets.append(ds)
+        try:
+            if nii_vol is not None and nii_inv_affine is not None and hasattr(ds, "ImagePositionPatient") and hasattr(ds, "ImageOrientationPatient"):
+                arr, _, _ = nifti_dicom._resample_volume_to_dicom_slice(nii_vol, nii_inv_affine, ds, order=0)
+            else:
+                raw = ds.pixel_array.astype(np.float64)
+                slope = float(getattr(ds, "RescaleSlope", 1.0))
+                intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+                arr = raw * slope + intercept
+            arr = np.where(np.isfinite(arr), arr, 0.0)
+            rescaled_slices.append(arr)
+        except Exception:
+            rescaled_slices.append(None)
+
+    vol_scale = None
+    vol_wc = None
+    vol_ww = None
+    t2star_scale_to_ms = 1000.0
+    if kind in ("swi", "minip"):
+        valid = [a for a in rescaled_slices if a is not None]
+        if valid:
+            stack = np.stack(valid, axis=0)
+            vmax = float(np.max(stack))
+            vol_scale = (4095.0 / vmax) if vmax > 0.0 else 1.0
+            u16_stack = np.clip(np.rint(stack * vol_scale), 0.0, 4095.0)
+            nz = u16_stack[u16_stack > 40.0]
+            if nz.size == 0:
+                nz = u16_stack[u16_stack > 0.0]
+            if nz.size > 0:
+                p2 = float(np.percentile(nz, 2))
+                p98 = float(np.percentile(nz, 98))
+                vol_wc = str(int(round(0.5 * (p2 + p98))))
+                vol_ww = str(max(1, int(round(p98 - p2))))
+            else:
+                vol_wc, vol_ww = "2048", "4095"
+    elif kind == "t2starmap":
+        valid = [a for a in rescaled_slices if a is not None]
+        if valid:
+            stack = np.stack(valid, axis=0)
+            nz = stack[stack > 0.0]
+            if nz.size > 0 and float(np.median(nz)) > 5.0:
+                t2star_scale_to_ms = 1.0  # already in milliseconds
+
+    out_files = []
+    for idx, (ds, val) in enumerate(zip(datasets, rescaled_slices), 1):
         for attr in copy_attrs:
-            val = getattr(ref_ds, attr, None)
-            if val is not None and (attr in ("StudyInstanceUID", "PatientName", "PatientID", "StudyID", "StudyDate", "StudyTime") or not getattr(ds, attr, None)):
-                setattr(ds, attr, val)
+            v = getattr(ref_ds, attr, None)
+            if v is not None and (attr in ("StudyInstanceUID", "PatientName", "PatientID", "StudyID", "StudyDate", "StudyTime") or not getattr(ds, attr, None)):
+                setattr(ds, attr, v)
 
         ds.SeriesInstanceUID = new_series_uid
         ds.SeriesNumber = int(series_number)
@@ -176,27 +304,44 @@ def _prepare_dicoms_for_ge_db(dicom_files, dest_dir, ref_ds, series_number, seri
         if not getattr(ds, "Modality", None):
             ds.Modality = "MR"
 
-        # Store QSM chi maps in 12-bit-in-16-bit unsigned ppb (ppm*1000 + 2048) with W=300 L=0
-        if "qsm" in series_description.lower() or "chi" in series_description.lower():
+        if val is not None:
             try:
-                raw = ds.pixel_array.astype(np.float64)
-                slope = float(getattr(ds, "RescaleSlope", 1.0))
-                intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-                ppm = raw * slope + intercept
-                ppb_u16 = np.clip(np.rint(ppm * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
-                ds.PixelData = ppb_u16.tobytes()
-                ds.BitsAllocated = 16
-                ds.BitsStored = 12
-                ds.HighBit = 11
-                ds.PixelRepresentation = 0
-                ds.PhotometricInterpretation = "MONOCHROME2"
-                ds.RescaleSlope = "1"
-                ds.RescaleIntercept = "-2048"
-                ds.RescaleType = "PPB"
-                ds.WindowCenter = "0"
-                ds.WindowWidth = "300"
-                ds.add_new((0x0028, 0x0106), "US", int(ppb_u16.min()))
-                ds.add_new((0x0028, 0x0107), "US", int(ppb_u16.max()))
+                if kind == "chimap":
+                    # Store QSM chi maps in 12-bit-in-16-bit unsigned ppb (ppm*1000 + 2048) with W=300 L=0
+                    u16 = np.clip(np.rint(val * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+                    r_slope, r_int, r_type, wc, ww = "1", "-2048", "PPB", "0", "300"
+                elif kind == "t2starmap":
+                    # Store T2* in 12-bit unsigned at 0.1 ms precision (0..409.5 ms), clinical window 0..100 ms
+                    t2s_ms = np.clip(val * t2star_scale_to_ms, 0.0, 409.5)
+                    u16 = np.clip(np.rint(t2s_ms * 10.0), 0.0, 4095.0).astype(np.uint16)
+                    r_slope, r_int, r_type, wc, ww = "0.1", "0", "MS", "50", "100"
+                elif kind == "r2starmap":
+                    # Store R2* in 12-bit unsigned at 0.1 Hz precision (0..409.5 Hz), clinical window 0..70 Hz
+                    r2s_hz = np.clip(val, 0.0, 409.5)
+                    u16 = np.clip(np.rint(r2s_hz * 10.0), 0.0, 4095.0).astype(np.uint16)
+                    r_slope, r_int, r_type, wc, ww = "0.1", "0", "HZ", "35", "70"
+                elif kind in ("swi", "minip"):
+                    # Store SWI / minIP in 12-bit unsigned with consistent 3D volume-wide scaling & windowing
+                    u16 = np.clip(np.rint(val * (vol_scale or 1.0)), 0.0, 4095.0).astype(np.uint16)
+                    r_slope, r_int, r_type = "1", "0", "US"
+                    wc, ww = vol_wc or "2048", vol_ww or "4095"
+                else:
+                    u16 = None
+
+                if u16 is not None:
+                    ds.PixelData = u16.tobytes()
+                    ds.BitsAllocated = 16
+                    ds.BitsStored = 12
+                    ds.HighBit = 11
+                    ds.PixelRepresentation = 0
+                    ds.PhotometricInterpretation = "MONOCHROME2"
+                    ds.RescaleSlope = r_slope
+                    ds.RescaleIntercept = r_int
+                    ds.RescaleType = r_type
+                    ds.WindowCenter = wc
+                    ds.WindowWidth = ww
+                    ds.add_new((0x0028, 0x0106), "US", int(u16.min()))
+                    ds.add_new((0x0028, 0x0107), "US", int(u16.max()))
             except Exception:
                 pass
 
@@ -213,7 +358,7 @@ def _prepare_dicoms_for_ge_db(dicom_files, dest_dir, ref_ds, series_number, seri
         ds.is_little_endian = True
         ds.is_implicit_VR = (ds.file_meta.TransferSyntaxUID == pydicom.uid.ImplicitVRLittleEndian)
 
-        dst = os.path.join(dest_dir, "qsm_{0:05d}.dcm".format(idx))
+        dst = os.path.join(dest_dir, "{0}_{1:05d}.dcm".format(kind, idx))
         ds.save_as(dst, write_like_original=False)
         out_files.append(dst)
 
@@ -401,7 +546,17 @@ def run(
         qsm_alg = resolved_options.get("qsm_algorithm", "rts")
         fft_pad = str(resolved_options.get("fft_padding", "true")).lower() == "true"
         export_swi = str(resolved_options.get("export_swi", "false")).lower() == "true"
-        outputs = "chimap,swi" if export_swi else "chimap"
+        export_t2star = str(resolved_options.get("export_t2star", "false")).lower() == "true"
+        export_r2star = str(resolved_options.get("export_r2star", "false")).lower() == "true"
+
+        output_list = ["chimap"]
+        if export_swi:
+            output_list.extend(["swi", "minip"])
+        if export_t2star:
+            output_list.append("t2starmap")
+        if export_r2star:
+            output_list.append("r2starmap")
+        outputs = ",".join(output_list)
 
         cmd = [
             qsmxt_bin, "run", bids_dir, out_dir,
@@ -416,6 +571,12 @@ def run(
             cmd.extend(["--qsm-algorithm", qsm_alg])
         if fft_pad:
             cmd.append("--fft-padding")
+        if export_swi:
+            cmd.append("--do-swi")
+        if export_t2star:
+            cmd.append("--do-t2starmap")
+        if export_r2star:
+            cmd.append("--do-r2starmap")
 
         _prog(0.15, "Running QSMxT reconstruction...")
         _log("Running: " + " ".join(cmd))
@@ -448,17 +609,38 @@ def run(
         if not exported_dirs:
             raise RuntimeError("QSMxT produced no exported DICOM files.")
 
+        order_map = {"chimap": 0, "swi": 1, "minip": 2, "t2starmap": 3, "r2starmap": 4, "other": 5}
+        exported_dirs.sort(key=lambda item: (order_map.get(_classify_exported_output(item[0]), 5), item[0]))
+
         existing = ge_db.list_series(exam_info["exam_id"])
         next_ser = ge_db.next_series_number(existing, base=900)
         base_desc = (primary_series.get("series_description") or "").strip()
+        alg_label = qsm_alg.upper() if (qsm_alg and qsm_alg != "default") else ""
         imported = []
         for idx, (src_dir, dcms) in enumerate(exported_dirs):
-            fl = os.path.basename(src_dir).lower()
-            sfx = "QSM ppb" if ("chimap" in fl or "qsm" in fl or len(exported_dirs) == 1) else ("SWI" if "swi" in fl else fl[:20])
+            kind = _classify_exported_output(src_dir)
+            if kind == "chimap" or (kind == "other" and len(exported_dirs) == 1):
+                kind = "chimap"
+                sfx = "QSM {0} ppb".format(alg_label) if alg_label and alg_label != "RTS" else "QSM ppb"
+            elif kind == "swi":
+                sfx = "SWI"
+            elif kind == "minip":
+                sfx = "SWI minIP"
+            elif kind == "t2starmap":
+                sfx = "T2* ms"
+            elif kind == "r2starmap":
+                sfx = "R2* Hz"
+            else:
+                sfx = os.path.basename(src_dir)[:20]
             desc = "QSMxT {0} ({1})".format(sfx, base_desc)[:64] if base_desc else "QSMxT {0}".format(sfx)[:64]
             snum = next_ser + idx
             ge_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(snum))
-            suid, _ = _prepare_dicoms_for_ge_db(dcms, ge_dir, ref_ds, snum, desc, _log)
+            src_nii = _find_matching_nifti(out_dir, kind)
+            suid, _ = _prepare_dicoms_for_ge_db(
+                dcms, ge_dir, ref_ds, snum, desc, _log,
+                output_kind=kind,
+                source_nifti_path=src_nii,
+            )
             _prog(0.95, "Importing {0} into GE database...".format(desc))
             inst = ge_db.install_dicom_dir(
                 ge_dir,
@@ -466,7 +648,13 @@ def run(
                 exam_id=exam_info["exam_id"],
                 expected_series_uid=suid,
             )
-            imported.append({"series_number": snum, "series_description": desc, "series_uid": suid, "image_count": inst["installed_count"]})
+            imported.append({
+                "output_kind": kind,
+                "series_number": snum,
+                "series_description": desc,
+                "series_uid": suid,
+                "image_count": inst["installed_count"],
+            })
 
         updated = ge_db.list_series(exam_info["exam_id"])
         uids = set(s["series_uid"] for s in imported)

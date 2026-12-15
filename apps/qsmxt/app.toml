@@ -1,5 +1,5 @@
 id = "qsmxt"
-version = "0.1.1"
+version = "0.1.3"
 runtime_tier = "native-cli"
 
 [ge]
@@ -69,7 +69,21 @@ name = "export_swi"
 default = "false"
 allowed_values = ["false", "true"]
 expose_in_xml = false
-description = "Also export Susceptibility-Weighted Imaging (SWI) series"
+description = "Also compute and export Susceptibility-Weighted Imaging (SWI + minIP)"
+
+[[options]]
+name = "export_t2star"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Also compute and export T2* relaxation map in ms (multi-echo)"
+
+[[options]]
+name = "export_r2star"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Also compute and export R2* decay rate map in Hz (multi-echo)"
 
 [[outputs]]
 id = "chimap"

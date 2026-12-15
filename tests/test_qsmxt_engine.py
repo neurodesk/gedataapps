@@ -222,6 +222,213 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
         self.assertIn("REAL", observed["real_json"]["ImageType"])
         self.assertEqual(observed["real_json"]["StudyInstanceUID"], "1.2.3.4")
 
+    def test_classify_exported_output_and_cli_flags_for_swi_t2star_r2star(self):
+        self.assertEqual(qsmxt_engine._classify_exported_output("sub-01_Chimap_dicoms"), "chimap")
+        self.assertEqual(qsmxt_engine._classify_exported_output("sub-01_swi_dicoms"), "swi")
+        self.assertEqual(qsmxt_engine._classify_exported_output("sub-01_minIP_dicoms"), "minip")
+        self.assertEqual(qsmxt_engine._classify_exported_output("sub-01_T2starmap_dicoms"), "t2starmap")
+        self.assertEqual(qsmxt_engine._classify_exported_output("sub-01_R2starmap_dicoms"), "r2starmap")
+
+        src_dir = os.path.join(self.tmp, "pool_s11")
+        os.makedirs(src_dir)
+        src_files = [os.path.join(src_dir, "i1.MRDC.1")]
+        with open(src_files[0], "wb") as fh:
+            fh.write(b"DICM")
+
+        series_info = {
+            "image_set_id": 11,
+            "exam_id": 3,
+            "patient_id": 3,
+            "dcm_series_id": "3",
+            "series_description": "Brain Ax QSM_8echo_SWAN_3D",
+            "role": "complex",
+            "pool_dir": src_dir,
+        }
+        exam_info = {"exam_id": 3, "dcm_exam_id": "8335", "patient_name": "Test scan^DBS"}
+        manifest = mmod.load_manifest("qsmxt")
+        observed = {"cmds": [], "prep_calls": []}
+
+        def _fake_dcm2niix(dcm2niix_bin, dicom_dir, out_dir, prefix, log_cb=None):
+            os.makedirs(out_dir, exist_ok=True)
+            out = []
+            for e, te in ((1, 0.004), (2, 0.008)):
+                for suffix, it_tok in (("_real", "REAL"), ("_imaginary", "IMAGINARY")):
+                    nii = os.path.join(out_dir, "{0}_e{1}{2}.nii".format(prefix, e, suffix))
+                    js = nii[:-4] + ".json"
+                    meta = {"EchoNumber": e, "EchoTime": te, "ImageType": ["ORIGINAL", "PRIMARY", it_tok]}
+                    with open(nii, "wb") as fh:
+                        fh.write(b"NII")
+                    with open(js, "w", encoding="utf-8") as fh:
+                        json.dump(meta, fh)
+                    out.append((e, te, nii, js, meta))
+            return out
+
+        class _FakeProc(object):
+            def __init__(self, cmd):
+                observed["cmds"].append(list(cmd))
+                out_dir = cmd[3]
+                extra = os.path.join(out_dir, "derivatives", "qsmxt", "sub-01", "extra_files")
+                for sub in ("sub-01_Chimap_dicoms", "sub-01_swi_dicoms", "sub-01_minIP_dicoms", "sub-01_T2starmap_dicoms"):
+                    d = os.path.join(extra, sub)
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, "slice_0001.dcm"), "wb") as fh:
+                        fh.write(b"OUT")
+                self.stdout = mock.MagicMock()
+                self.stdout.readline.side_effect = ["SWI complete\n", "T2* and R2* complete\n", ""]
+
+            def wait(self):
+                return 0
+
+        def _fake_prepare(dcms, ge_dir, ref_ds, snum, desc, log_cb=None, output_kind=None, source_nifti_path=None):
+            observed["prep_calls"].append((output_kind, snum, desc))
+            return ("1.2.3.{0}".format(snum), ["out.dcm"])
+
+        with mock.patch.object(mmod, "find_asset_path", return_value="/usr/local/bin/fake"), \
+             mock.patch.object(ge_db, "get_series_dicom_files", return_value=src_files), \
+             mock.patch.object(qsmxt_engine, "_run_dcm2niix", side_effect=_fake_dcm2niix), \
+             mock.patch.object(qsmxt_engine.pydicom, "dcmread", return_value=_FakeDataset()), \
+             mock.patch.object(qsmxt_engine.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd)), \
+             mock.patch.object(qsmxt_engine, "_prepare_dicoms_for_ge_db", side_effect=_fake_prepare), \
+             mock.patch.object(ge_db, "list_series", return_value=[{"dcm_series_id": "3", "series_uid": "1.2.3.3"}]), \
+             mock.patch.object(ge_db, "install_dicom_dir", return_value={"installed_count": 1, "method": "sdcopen"}):
+            res = qsmxt_engine.run(
+                manifest=manifest,
+                exam_info=exam_info,
+                role_series_map={"magnitude": series_info, "phase": None, "real": None, "imaginary": None},
+                resolved_options={
+                    "pipeline": "qsmxt-defaults",
+                    "qsm_algorithm": "star",
+                    "fft_padding": "true",
+                    "export_swi": "true",
+                    "export_t2star": "true",
+                    "export_r2star": "false",
+                },
+            )
+
+        cmd = observed["cmds"][0]
+        self.assertIn("--do-swi", cmd)
+        self.assertIn("--do-t2starmap", cmd)
+        self.assertNotIn("--do-r2starmap", cmd)
+        self.assertIn("--qsm-algorithm", cmd)
+        self.assertEqual(cmd[cmd.index("--qsm-algorithm") + 1], "star")
+        self.assertEqual(cmd[cmd.index("--dicom-outputs") + 1], "chimap,swi,minip,t2starmap")
+        self.assertEqual([c[0] for c in observed["prep_calls"]], ["chimap", "swi", "minip", "t2starmap"])
+        self.assertTrue(observed["prep_calls"][0][2].startswith("QSMxT QSM STAR ppb"))
+        self.assertTrue(observed["prep_calls"][1][2].startswith("QSMxT SWI ("))
+        self.assertTrue(observed["prep_calls"][2][2].startswith("QSMxT SWI minIP ("))
+        self.assertTrue(observed["prep_calls"][3][2].startswith("QSMxT T2* ms ("))
+        self.assertEqual(len(res["imported_series"]), 4)
+
+    def test_prepare_dicoms_preserves_t2star_and_swi_units_without_ppb_corruption(self):
+        import numpy as np
+        import pydicom
+        from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+        from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
+
+        def _make_dcm(path, arr_u16, slope, intercept):
+            fm = FileMetaDataset()
+            fm.MediaStorageSOPClassUID = MRImageStorage
+            fm.MediaStorageSOPInstanceUID = generate_uid()
+            fm.TransferSyntaxUID = ExplicitVRLittleEndian
+            fm.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+            ds = FileDataset(path, {}, file_meta=fm, preamble=b"\x00" * 128)
+            ds.SOPClassUID = MRImageStorage
+            ds.SOPInstanceUID = fm.MediaStorageSOPInstanceUID
+            ds.Modality = "MR"
+            ds.Rows, ds.Columns = arr_u16.shape
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.BitsAllocated = 16
+            ds.BitsStored = 16
+            ds.HighBit = 15
+            ds.PixelRepresentation = 0
+            ds.RescaleSlope = str(slope)
+            ds.RescaleIntercept = str(intercept)
+            ds.PixelData = arr_u16.tobytes()
+            ds.is_little_endian = True
+            ds.is_implicit_VR = False
+            ds.save_as(path, write_like_original=False)
+
+        ref_ds = _FakeDataset()
+        # T2* in seconds (0.045 s = 45.0 ms)
+        t2_in = os.path.join(self.tmp, "t2_in.dcm")
+        _make_dcm(t2_in, np.array([[0, 45000], [20000, 65000]], dtype=np.uint16), slope=1e-6, intercept=0.0)
+        _, t2_out = qsmxt_engine._prepare_dicoms_for_ge_db(
+            [t2_in], os.path.join(self.tmp, "t2_out"), ref_ds, 903, "QSMxT T2* ms (SWAN)", output_kind="t2starmap"
+        )
+        ds_t2 = pydicom.dcmread(t2_out[0])
+        self.assertEqual(ds_t2.RescaleType, "MS")
+        self.assertEqual(float(ds_t2.RescaleSlope), 0.1)
+        self.assertEqual(float(ds_t2.RescaleIntercept), 0.0)
+        self.assertEqual(ds_t2.BitsStored, 12)
+        rescaled_t2 = ds_t2.pixel_array.astype(np.float64) * float(ds_t2.RescaleSlope) + float(ds_t2.RescaleIntercept)
+        self.assertAlmostEqual(rescaled_t2[0, 1], 45.0, places=1)
+        self.assertAlmostEqual(rescaled_t2[1, 0], 20.0, places=1)
+
+        # SWI in [0, 0.8] arbitrary units -> 12-bit unsigned without ppb offset
+        swi_in = os.path.join(self.tmp, "swi_in.dcm")
+        _make_dcm(swi_in, np.array([[0, 32768], [16384, 65535]], dtype=np.uint16), slope=1e-5, intercept=0.0)
+        _, swi_out = qsmxt_engine._prepare_dicoms_for_ge_db(
+            [swi_in], os.path.join(self.tmp, "swi_out"), ref_ds, 901, "QSMxT SWI (SWAN)", output_kind="swi"
+        )
+        ds_swi = pydicom.dcmread(swi_out[0])
+        self.assertEqual(ds_swi.RescaleType, "US")
+        self.assertEqual(float(ds_swi.RescaleIntercept), 0.0)
+        self.assertEqual(ds_swi.BitsStored, 12)
+        self.assertEqual(int(ds_swi.pixel_array.max()), 4095)
+        self.assertGreater(int(ds_swi.WindowWidth), 0)
+
+        # T2* from unquantized float32 NIfTI when upstream DICOM was crushed to zeros by 1e5 s outlier
+        import struct
+        nii_path = os.path.join(self.tmp, "sub-01_T2starmap.nii")
+        vol = np.array([[[0.048, 0.032], [0.065, 144000.0]]], dtype=np.float32)  # shape (1, 2, 2) -> Wait: (nx=2, ny=2, nz=1)
+        vol = np.zeros((2, 2, 1), dtype=np.float32)
+        vol[0, 0, 0] = 0.048
+        vol[1, 0, 0] = 0.032
+        vol[0, 1, 0] = 0.065
+        vol[1, 1, 0] = 144000.0
+        hdr = bytearray(348)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, 2, 2, 1, 1, 1, 1, 1)
+        struct.pack_into("<hh", hdr, 70, 16, 32)
+        struct.pack_into("<8f", hdr, 76, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<f", hdr, 112, 1.0)
+        struct.pack_into("<hh", hdr, 252, 0, 1)
+        # Identity RAS affine: ras = [i, j, k]
+        struct.pack_into("<4f", hdr, 280, 1.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, 1.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 1.0, 0.0)
+        hdr[344:348] = b"n+1\x00"
+        with open(nii_path, "wb") as fh:
+            fh.write(hdr)
+            fh.write(b"\x00\x00\x00\x00")
+            fh.write(vol.tobytes(order="F"))
+
+        t2_crushed = os.path.join(self.tmp, "t2_crushed.dcm")
+        _make_dcm(t2_crushed, np.array([[0, 0], [0, 65535]], dtype=np.uint16), slope=2.2, intercept=0.0)
+        ds_c = pydicom.dcmread(t2_crushed)
+        ds_c.ImagePositionPatient = ["0.0", "0.0", "0.0"]
+        ds_c.ImageOrientationPatient = ["-1.0", "0.0", "0.0", "0.0", "-1.0", "0.0"]
+        ds_c.PixelSpacing = ["1.0", "1.0"]
+        ds_c.save_as(t2_crushed, write_like_original=False)
+
+        _, t2_fixed = qsmxt_engine._prepare_dicoms_for_ge_db(
+            [t2_crushed],
+            os.path.join(self.tmp, "t2_fixed_out"),
+            ref_ds,
+            906,
+            "QSMxT T2* ms (SWAN)",
+            output_kind="t2starmap",
+            source_nifti_path=nii_path,
+        )
+        ds_f = pydicom.dcmread(t2_fixed[0])
+        res_f = ds_f.pixel_array.astype(np.float64) * float(ds_f.RescaleSlope) + float(ds_f.RescaleIntercept)
+        self.assertAlmostEqual(res_f[0, 0], 48.0, places=1)
+        self.assertAlmostEqual(res_f[0, 1], 32.0, places=1)
+        self.assertAlmostEqual(res_f[1, 0], 65.0, places=1)
+        self.assertAlmostEqual(res_f[1, 1], 409.5, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
