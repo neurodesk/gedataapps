@@ -1,6 +1,8 @@
-"""Engine dispatcher for all 15 Neurodesk GE SIGNAWorks Data Apps."""
+"""Engine dispatcher for all 15 Neurodesk GE SIGNAWorks Data Apps.
 
-from . import probe, qiba_msk, qsmxt, webapp_nifti
+Engines are imported lazily inside `run_app()` so GUI startup and lightweight apps
+(like `qsmxt` and `probe`) do not require optional dependencies such as SciPy.
+"""
 
 
 def run_app(
@@ -17,6 +19,8 @@ def run_app(
 ):
     """Dispatch execution for any declared app manifest."""
     if "webapp" in manifest:
+        from . import webapp_nifti
+
         return webapp_nifti.run(
             manifest=manifest,
             exam_info=exam_info,
@@ -31,6 +35,8 @@ def run_app(
 
     app_id = manifest["id"]
     if app_id == "qsmxt":
+        from . import qsmxt
+
         return qsmxt.run(
             manifest=manifest,
             exam_info=exam_info,
@@ -44,6 +50,8 @@ def run_app(
             cancel_event=cancel_event,
         )
     if app_id == "probe":
+        from . import probe
+
         return probe.run(
             manifest=manifest,
             exam_info=exam_info,
@@ -53,6 +61,8 @@ def run_app(
             progress_cb=progress_cb,
         )
     if app_id == "qiba-msk":
+        from . import qiba_msk
+
         return qiba_msk.run(
             manifest=manifest,
             exam_info=exam_info,

@@ -19,7 +19,11 @@ import struct
 import numpy as np
 import pydicom
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
-from scipy import ndimage
+
+try:
+    from scipy import ndimage
+except ImportError:
+    ndimage = None
 
 _NIFTI_DTYPES = {
     2: np.uint8,
@@ -179,6 +183,105 @@ def read_nifti(path):
     return {"data": data, "affine": affine, "zooms": zooms, "shape": data.shape}
 
 
+def align_slice_orientation(arr, iop, ipp, pixel_spacing, src_iop=None, tol=0.9):
+    """Align a 2D slice pixel array + DICOM IOP/IPP/PixelSpacing to match a source/standard plane.
+
+    Gates on the slice normal: aligns to `src_iop` only when `src_iop` is provided and
+    `|n_out . n_src| >= tol`; otherwise aligns to standard clinical LPS orientation for the
+    output slice plane (axial: +X/+Y, coronal: +X/-Z, sagittal: +Y/-Z). Preserves exact
+    physical 3D patient coordinate of every pixel (zero interpolation).
+    """
+    arr = np.asarray(arr)
+    r = np.array([float(x) for x in iop[:3]], dtype=np.float64)
+    c = np.array([float(x) for x in iop[3:6]], dtype=np.float64)
+    p = np.array([float(x) for x in ipp[:3]], dtype=np.float64)
+    rs = float(pixel_spacing[0])  # DICOM PixelSpacing = [row_spacing, col_spacing]
+    cs = float(pixel_spacing[1])
+    n = np.cross(r, c)
+
+    use_src = False
+    if src_iop is not None and len(src_iop) >= 6:
+        sr = np.array([float(x) for x in src_iop[:3]], dtype=np.float64)
+        sc = np.array([float(x) for x in src_iop[3:6]], dtype=np.float64)
+        if abs(float(np.dot(n, np.cross(sr, sc)))) >= float(tol):
+            tr, tc = sr, sc
+            use_src = True
+
+    if not use_src:
+        dom = int(np.argmax(np.abs(n)))
+        if dom == 2:
+            tr = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            tc = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        elif dom == 1:
+            tr = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            tc = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        else:
+            tr = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            tc = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+    if (
+        abs(float(np.dot(c, tr))) + abs(float(np.dot(r, tc)))
+        > abs(float(np.dot(r, tr))) + abs(float(np.dot(c, tc)))
+    ):
+        arr = arr.T
+        r, c = c, r
+        rs, cs = cs, rs
+
+    rows, cols = arr.shape[:2]
+    if float(np.dot(r, tr)) < 0.0:
+        arr = arr[:, ::-1]
+        p = p + float(cols - 1) * cs * r
+        r = -r
+    if float(np.dot(c, tc)) < 0.0:
+        arr = arr[::-1, :]
+        p = p + float(rows - 1) * rs * c
+        c = -c
+
+    return np.ascontiguousarray(arr), np.concatenate([r, c]), p, (rs, cs)
+
+
+def _sample_volume_3d(vol_3d, vx, vy, vz, in_bounds, order=1):
+    """Sample a 3D volume at fractional voxel coordinates with half-voxel edge clamping.
+
+    Uses SciPy `map_coordinates` when available and falls back to exact pure-NumPy
+    nearest-neighbor (order=0) or trilinear (order=1) interpolation when SciPy is absent
+    (e.g. GE MR30.1).
+    """
+    nx, ny, nz = vol_3d.shape
+    vx_c = np.clip(vx, 0.0, float(max(0, nx - 1)))
+    vy_c = np.clip(vy, 0.0, float(max(0, ny - 1)))
+    vz_c = np.clip(vz, 0.0, float(max(0, nz - 1)))
+
+    if ndimage is not None:
+        coords = np.array([vx_c.ravel(), vy_c.ravel(), vz_c.ravel()], dtype=np.float64)
+        sampled = ndimage.map_coordinates(vol_3d, coords, order=order, mode="nearest").reshape(vx.shape)
+        return np.where(in_bounds, sampled, 0.0)
+
+    if int(order) == 0:
+        ix = np.clip(np.floor(vx_c + 0.5).astype(np.int64), 0, nx - 1)
+        iy = np.clip(np.floor(vy_c + 0.5).astype(np.int64), 0, ny - 1)
+        iz = np.clip(np.floor(vz_c + 0.5).astype(np.int64), 0, nz - 1)
+        return np.where(in_bounds, vol_3d[ix, iy, iz], 0.0)
+
+    x0 = np.floor(vx_c).astype(np.int64)
+    y0 = np.floor(vy_c).astype(np.int64)
+    z0 = np.floor(vz_c).astype(np.int64)
+    x1 = np.minimum(x0 + 1, nx - 1)
+    y1 = np.minimum(y0 + 1, ny - 1)
+    z1 = np.minimum(z0 + 1, nz - 1)
+    dx = vx_c - x0
+    dy = vy_c - y0
+    dz = vz_c - z0
+    c00 = vol_3d[x0, y0, z0] * (1.0 - dx) + vol_3d[x1, y0, z0] * dx
+    c01 = vol_3d[x0, y0, z1] * (1.0 - dx) + vol_3d[x1, y0, z1] * dx
+    c10 = vol_3d[x0, y1, z0] * (1.0 - dx) + vol_3d[x1, y1, z0] * dx
+    c11 = vol_3d[x0, y1, z1] * (1.0 - dx) + vol_3d[x1, y1, z1] * dx
+    c0 = c00 * (1.0 - dy) + c10 * dy
+    c1 = c01 * (1.0 - dy) + c11 * dy
+    sampled = c0 * (1.0 - dz) + c1 * dz
+    return np.where(in_bounds, sampled, 0.0)
+
+
 def _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=1):
     """Sample a 3D NIfTI volume (RAS) onto a DICOM slice's exact physical LPS grid."""
     rows = int(ds.Rows)
@@ -213,9 +316,8 @@ def _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=1):
         & (vy >= -0.5) & (vy <= ny - 0.5)
         & (vz >= -0.5) & (vz <= nz - 0.5)
     )
-    coords = np.array([vx.ravel(), vy.ravel(), vz.ravel()], dtype=np.float64)
-    sampled = ndimage.map_coordinates(vol_3d, coords, order=order, mode="constant", cval=0.0)
-    return sampled.reshape((rows, cols)), int(in_bounds.sum()), int(rows * cols)
+    sampled = _sample_volume_3d(vol_3d, vx, vy, vz, in_bounds, order=order)
+    return sampled, int(in_bounds.sum()), int(rows * cols)
 
 
 def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=None):
@@ -472,26 +574,38 @@ def write_nifti_to_classic_dicoms(
         dz = float(np.linalg.norm(lps_aff[:3, 2])) or 1.0
         row_dir = lps_aff[:3, 0] / dx  # along x (columns)
         col_dir = lps_aff[:3, 1] / dy  # along y (rows)
-        slices_f64 = [data[:, :, k].T for k in range(nz)]  # (ny, nx)
-        u16_list, meta = _encode_pixels_and_window(slices_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
+        raw_iop = np.concatenate([row_dir, col_dir])
+        template_ds = ref_datasets[0][3]
+        src_iop = getattr(template_ds, "ImageOrientationPatient", None)
+
+        aligned_slices = []
+        aligned_geoms = []
+        for k in range(nz):
+            origin = lps_aff[:3, 3] + float(k) * lps_aff[:3, 2]
+            sl_raw = data[:, :, k].T  # (ny, nx)
+            sl_al, iop_al, ipp_al, ps_al = align_slice_orientation(
+                sl_raw, raw_iop, origin, (dy, dx), src_iop=src_iop
+            )
+            aligned_slices.append(sl_al)
+            aligned_geoms.append((iop_al, ipp_al, ps_al))
+
+        u16_list, meta = _encode_pixels_and_window(aligned_slices, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
         nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
         if require_nonzero_voxels and nz_count == 0:
             raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
 
-        template_ds = ref_datasets[0][3]
         new_for_uid = generate_uid()
         written = []
         for k in range(nz):
             out_ds = template_ds.copy()
-            origin = lps_aff[:3, 3] + float(k) * lps_aff[:3, 2]
-            out_ds.ImagePositionPatient = ["{0:.6f}".format(float(v)) for v in origin]
-            out_ds.ImageOrientationPatient = [
-                "{0:.6f}".format(float(v)) for v in list(row_dir) + list(col_dir)
-            ]
-            out_ds.PixelSpacing = ["{0:.6f}".format(dy), "{0:.6f}".format(dx)]
+            iop_al, ipp_al, ps_al = aligned_geoms[k]
+            out_ds.ImagePositionPatient = ["{0:.6f}".format(float(v)) for v in ipp_al]
+            out_ds.ImageOrientationPatient = ["{0:.6f}".format(float(v)) for v in iop_al]
+            out_ds.PixelSpacing = ["{0:.6f}".format(float(ps_al[0])), "{0:.6f}".format(float(ps_al[1]))]
             out_ds.SliceThickness = "{0:.6f}".format(dz)
             out_ds.SpacingBetweenSlices = "{0:.6f}".format(dz)
-            out_ds.SliceLocation = "{0:.6f}".format(float(origin[2]))
+            sl_norm = np.cross(iop_al[:3], iop_al[3:6])
+            out_ds.SliceLocation = "{0:.6f}".format(float(np.dot(ipp_al, sl_norm)))
             out_ds.FrameOfReferenceUID = new_for_uid
             _finalize_dicom_slice(
                 out_ds, u16_list[k], meta, series_uid, series_number, series_description,
@@ -580,7 +694,14 @@ def _fit_panel(img_2d, size=150):
         arr = np.clip(arr / vmax * 3600.0, 0.0, 3600.0)
     h, w = arr.shape
     scale = min(float(size) / max(1, h), float(size) / max(1, w))
-    zoomed = ndimage.zoom(arr, (scale, scale), order=0)
+    if ndimage is not None:
+        zoomed = ndimage.zoom(arr, (scale, scale), order=0)
+    else:
+        zh = max(1, int(round(h * scale)))
+        zw = max(1, int(round(w * scale)))
+        yi = np.clip(np.floor(np.linspace(0.0, max(0, h - 1), zh) + 0.5).astype(np.int64), 0, max(0, h - 1))
+        xi = np.clip(np.floor(np.linspace(0.0, max(0, w - 1), zw) + 0.5).astype(np.int64), 0, max(0, w - 1))
+        zoomed = arr[np.ix_(yi, xi)]
     panel = np.zeros((size, size), dtype=np.uint16)
     zh, zw = zoomed.shape[:2]
     y0 = max(0, (size - zh) // 2)

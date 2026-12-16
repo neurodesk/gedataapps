@@ -59,13 +59,17 @@ for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
 PY
 
 chmod 755 "${LAUNCHER}" "${INSTALL_DIR}/run_qsmxt_dataapp"
-chown -R sdc:informix "${INSTALL_DIR}"
+SDC_OWNER="sdc"
+if getent group informix >/dev/null 2>&1; then
+  SDC_OWNER="sdc:informix"
+fi
+chown -R "${SDC_OWNER}" "${INSTALL_DIR}"
 
 # Keep legacy /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp pointing at the unified launcher
 mkdir -p /opt/gehc/mr_qsmxt_dataapp
 cp "${INSTALL_DIR}/run_qsmxt_dataapp" /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
 chmod 755 /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-chown -R sdc:informix /opt/gehc/mr_qsmxt_dataapp
+chown -R "${SDC_OWNER}" /opt/gehc/mr_qsmxt_dataapp
 
 # Optionally download & SHA-256 verify Linux x64 bundles for selected apps
 if [ -n "${BUNDLES_TO_INSTALL}" ]; then

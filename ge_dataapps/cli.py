@@ -74,10 +74,11 @@ def _resolve_exam_and_roles(manifest, args):
             role_map["imaginary"] = None
 
     for rid, spec in role_overrides.items():
-        match = next(
-            (s for s in series_list if str(s["dcm_series_id"]) == str(spec) or str(s["image_set_id"]) == str(spec)),
-            None,
-        )
+        spec_s = str(spec)
+        # Match DICOM SeriesNumber (dcm_series_id) across all series before falling back to internal image_set_id
+        match = next((s for s in series_list if str(s["dcm_series_id"]) == spec_s), None)
+        if match is None:
+            match = next((s for s in series_list if str(s["image_set_id"]) == spec_s), None)
         if match is None:
             raise RuntimeError("Series '{0}' for role '{1}' not found in Exam {2}".format(spec, rid, exam_info["exam_id"]))
         role_map[rid] = match

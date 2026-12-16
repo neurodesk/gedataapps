@@ -184,7 +184,7 @@ class TestNiftiDicom(unittest.TestCase):
             nifti_path=nii_path,
             reference_dicom_files=refs,
             dest_dir=out_dir,
-            series_number=920,
+            series_number=520,
             series_description="SynthSR 1mm",
             encoding="intensity-image",
             grid_mode="nifti-grid",
@@ -193,6 +193,120 @@ class TestNiftiDicom(unittest.TestCase):
         ds0 = pydicom.dcmread(res["written_files"][0])
         self.assertEqual(ds0.Rows, 14)
         self.assertEqual(ds0.Columns, 12)
+        iop0 = [float(x) for x in ds0.ImageOrientationPatient]
+        self.assertTrue(np.allclose(iop0, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], atol=1e-5))
+
+    def test_nifti_grid_ras_positive_affine_emits_upright_lps(self):
+        ref_dir = os.path.join(self.tmp, "ref_ras")
+        os.makedirs(ref_dir)
+        refs = _write_synthetic_dicom_stack(ref_dir, nx=12, ny=10, nz=4)
+
+        # Positive RAS diagonal affine (typical SynthSR / dcm2niix RAS output)
+        affine = np.array([
+            [1.0, 0.0, 0.0, -5.0],
+            [0.0, 1.2, 0.0, -6.0],
+            [0.0, 0.0, 2.0, 10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        vol = np.zeros((8, 10, 4), dtype=np.float32)
+        vol[1, 2, 1] = 800.0
+        vol[6, 7, 1] = 200.0
+        nii_path = os.path.join(self.tmp, "ras_pos.nii.gz")
+        _write_test_nifti_gz(nii_path, vol, affine, datatype=16)
+
+        out_dir = os.path.join(self.tmp, "out_ras_grid")
+        res = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_path,
+            reference_dicom_files=refs,
+            dest_dir=out_dir,
+            series_number=521,
+            series_description="RAS Grid Upright",
+            encoding="intensity-image",
+            grid_mode="nifti-grid",
+        )
+        ds1 = pydicom.dcmread(res["written_files"][1])
+        iop = np.array([float(x) for x in ds1.ImageOrientationPatient])
+        ipp = np.array([float(x) for x in ds1.ImagePositionPatient])
+        ps = [float(x) for x in ds1.PixelSpacing]
+        self.assertTrue(np.allclose(iop, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], atol=1e-5))
+        # Verify the bright voxel at RAS voxel (1, 2, 1) -> RAS (-4.0, -3.6, 12.0) -> LPS (4.0, 3.6, 12.0)
+        # sits at the exact pixel whose physical LPS matches (4.0, 3.6, 12.0).
+        arr = ds1.pixel_array
+        rmax, cmax = np.unravel_index(int(np.argmax(arr)), arr.shape)
+        lps = ipp + cmax * ps[1] * iop[:3] + rmax * ps[0] * iop[3:]
+        self.assertTrue(np.allclose(lps, [4.0, 3.6, 12.0], atol=1e-4))
+
+    def test_align_slice_orientation_preserves_physical_coords_all_planes(self):
+        theta = np.deg2rad(25.0)
+        cases = [
+            # (name, out_iop, src_iop, shape, ps, expected_iop)
+            ("axial_180", [-1, 0, 0, 0, -1, 0], [1, 0, 0, 0, 1, 0], (7, 11), (0.8, 1.2), [1, 0, 0, 0, 1, 0]),
+            ("oblique_25_180", [-1, 0, 0, 0, -np.cos(theta), -np.sin(theta)], [1, 0, 0, 0, np.cos(theta), np.sin(theta)], (8, 10), (0.9, 1.1), [1, 0, 0, 0, np.cos(theta), np.sin(theta)]),
+            # Sagittal source, RAS axial output: normal gate falls back to standard axial (no transpose)
+            ("sag_src_axial_out", [-1, 0, 0, 0, -1, 0], [0, 1, 0, 0, 0, -1], (9, 13), (0.7, 1.3), [1, 0, 0, 0, 1, 0]),
+            # Coronal source, RAS axial output: normal gate falls back to standard axial
+            ("cor_src_axial_out", [-1, 0, 0, 0, -1, 0], [1, 0, 0, 0, 0, -1], (9, 13), (0.7, 1.3), [1, 0, 0, 0, 1, 0]),
+            # Transposed axial axes with non-square shape and unequal PixelSpacing
+            ("axial_transposed", [0, -1, 0, 1, 0, 0], [1, 0, 0, 0, 1, 0], (7, 11), (0.75, 1.25), [1, 0, 0, 0, 1, 0]),
+        ]
+        ipp0 = np.array([15.5, -22.25, 42.0], dtype=np.float64)
+        for name, out_iop, src_iop, shape, ps, exp_iop in cases:
+            rows, cols = shape
+            arr = np.arange(rows * cols, dtype=np.int32).reshape(shape)
+            # Record physical LPS position of every unique pixel value before alignment
+            r0 = np.array(out_iop[:3], dtype=np.float64)
+            c0 = np.array(out_iop[3:], dtype=np.float64)
+            before = {}
+            for i in range(rows):
+                for j in range(cols):
+                    before[int(arr[i, j])] = ipp0 + j * ps[1] * r0 + i * ps[0] * c0
+
+            aligned, new_iop, new_ipp, new_ps = nifti_dicom.align_slice_orientation(
+                arr, out_iop, ipp0, ps, src_iop=src_iop
+            )
+            self.assertTrue(np.allclose(new_iop, exp_iop, atol=1e-6), msg=name)
+            rn = new_iop[:3]
+            cn = new_iop[3:]
+            for i in range(aligned.shape[0]):
+                for j in range(aligned.shape[1]):
+                    phys = new_ipp + j * new_ps[1] * rn + i * new_ps[0] * cn
+                    self.assertTrue(np.allclose(phys, before[int(aligned[i, j])], atol=1e-9), msg=name)
+
+    def test_edge_slice_clamping_and_numpy_fallback_parity(self):
+        rng = np.random.RandomState(42)
+        vol = rng.uniform(10.0, 200.0, size=(6, 7, 5)).astype(np.float64)
+        # Include boundary -1e-12, (n-1)+1e-12, half-integer ties, and interior points
+        vx = np.array([[-1e-12, 0.5, 2.5, 5.0 + 1e-12], [1.25, 3.75, 4.99, -0.49]], dtype=np.float64)
+        vy = np.array([[0.0, 1.5, 3.2, 6.0 + 1e-12], [-1e-12, 2.5, 5.1, 6.49]], dtype=np.float64)
+        vz = np.array([[-1e-12, 0.5, 2.0, 4.0 + 1e-12], [1.5, 2.5, 3.9, 4.49]], dtype=np.float64)
+        in_bounds = np.ones_like(vx, dtype=bool)
+
+        saved_ndimage = nifti_dicom.ndimage
+        try:
+            nifti_dicom.ndimage = None
+            np_o0 = nifti_dicom._sample_volume_3d(vol, vx, vy, vz, in_bounds, order=0)
+            np_o1 = nifti_dicom._sample_volume_3d(vol, vx, vy, vz, in_bounds, order=1)
+            # Edge slices must NOT be zeroed!
+            self.assertTrue(np.all(np_o0 > 0.0))
+            self.assertTrue(np.all(np_o1 > 0.0))
+            # Verify half-integer tie (0.5 -> 1) uses floor(x + 0.5)
+            self.assertAlmostEqual(np_o0[0, 1], vol[1, 2, 1], places=12)
+
+            # Pure-NumPy burned-in QC panel resizing must work without SciPy
+            panel = nifti_dicom._fit_panel(vol[:, :, 0], size=64)
+            self.assertEqual(panel.shape, (64, 64))
+            self.assertGreater(int(panel.max()), 0)
+
+            if saved_ndimage is not None:
+                nifti_dicom.ndimage = saved_ndimage
+                sp_o0 = nifti_dicom._sample_volume_3d(vol, vx, vy, vz, in_bounds, order=0)
+                sp_o1 = nifti_dicom._sample_volume_3d(vol, vx, vy, vz, in_bounds, order=1)
+                self.assertTrue(np.all(sp_o0 > 0.0))
+                self.assertTrue(np.all(sp_o1 > 0.0))
+                self.assertTrue(np.allclose(np_o1, sp_o1, atol=1e-12))
+                self.assertTrue(np.allclose(np_o0, sp_o0, atol=1e-12))
+        finally:
+            nifti_dicom.ndimage = saved_ndimage
 
 
 if __name__ == "__main__":

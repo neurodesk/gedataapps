@@ -46,6 +46,8 @@ def _stage_and_convert_role(dcm2niix_bin, role_id, dicom_files, work_dir, allow_
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
     )
     out, _ = proc.communicate(timeout=300)
     if log_cb:
@@ -280,6 +282,8 @@ def run(
             stderr=subprocess.STDOUT,
             env=env,
             universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         for raw_line in iter(proc.stdout.readline, ""):
@@ -319,7 +323,8 @@ def run(
             })
 
         existing_series = ge_db.list_series(exam_info["exam_id"])
-        next_ser = ge_db.next_series_number(existing_series, base=900)
+        total_out = len(volume_jobs) + (1 if webapp.get("emit_qc_report") else 0)
+        allocated_snums = ge_db.allocate_series_numbers(existing_series, count=total_out)
         grid_mode = webapp.get("grid_mode", "source-slices")
         min_cov = float(webapp.get("min_in_bounds_percent", 50))
         base_desc = (primary_series.get("series_description") or "").strip()
@@ -333,7 +338,7 @@ def run(
             _log("Located output '{0}': {1}".format(out_spec["id"], out_nii))
 
             deriv_desc = manifest_mod.expand_template(job["derivation"], resolved_options)
-            ser_num = next_ser + idx
+            ser_num = allocated_snums[idx]
             sdesc = out_spec["series_description"]
             if base_desc and len(sdesc) + len(base_desc) + 3 <= 64:
                 sdesc = "{0} ({1})".format(sdesc, base_desc)
@@ -377,7 +382,7 @@ def run(
         # Optional derived-pixels-only 512x512 burned-in QC summary report
         if webapp.get("emit_qc_report") and qc_source is not None:
             qc_spec = outputs_spec[-1]
-            qc_ser_num = next_ser + len(volume_jobs)
+            qc_ser_num = allocated_snums[len(volume_jobs)]
             qc_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(qc_ser_num))
             qc_res = nifti_dicom.write_burned_in_qc_report(
                 label_volume=qc_source[0],

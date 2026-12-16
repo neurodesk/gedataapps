@@ -155,6 +155,86 @@ class TestGeDb(unittest.TestCase):
                     text = fh.read()
                 self.assertNotIn("os.symlink", text, msg="Found os.symlink in " + fn)
 
+    def test_allocate_series_numbers_handles_gaps_and_env_override(self):
+        # Default base is 500
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GE_DATAAPPS_SERIES_BASE", None)
+            self.assertEqual(ge_db.default_series_base(), 500)
+            # Single-number gap at 501: count=1 takes 501, count=2 skips to [503, 504]
+            series = [{"dcm_series_id": "500"}, {"dcm_series_id": "502"}]
+            self.assertEqual(ge_db.allocate_series_numbers(series, count=1), [501])
+            self.assertEqual(ge_db.allocate_series_numbers(series, count=2), [503, 504])
+            self.assertEqual(ge_db.next_series_number(series), 501)
+
+        # Valid env override
+        with mock.patch.dict(os.environ, {"GE_DATAAPPS_SERIES_BASE": "700"}):
+            self.assertEqual(ge_db.default_series_base(), 700)
+            self.assertEqual(ge_db.allocate_series_numbers([], count=3), [700, 701, 702])
+
+        # Invalid / non-positive env override falls back to 500
+        for bad in ("0", "-10", "notanumber", ""):
+            with mock.patch.dict(os.environ, {"GE_DATAAPPS_SERIES_BASE": bad}):
+                self.assertEqual(ge_db.default_series_base(), 500)
+
+    def test_classify_series_role_derived_precedence(self):
+        # Tumour Report masks vs QC summary (including when DB drops 4th ImageType token)
+        self.assertEqual(
+            ge_db._classify_series_role("DERIVED\\PRIMARY\\OTHER", "Tumour Report - Tumour Mask"),
+            "segmentation",
+        )
+        self.assertEqual(
+            ge_db._classify_series_role("DERIVED\\PRIMARY\\OTHER", "Tumour Report - Brain Mask"),
+            "segmentation",
+        )
+        self.assertEqual(
+            ge_db._classify_series_role("DERIVED\\PRIMARY\\OTHER", "Tumour Report - QC Summary"),
+            "qc_report",
+        )
+        self.assertEqual(
+            ge_db._classify_series_role("DERIVED\\SECONDARY\\OTHER\\QC_REPORT", "Tumour Report - Tumour Mask"),
+            "qc_report",
+        )
+        self.assertEqual(
+            ge_db._classify_series_role("DERIVED\\PRIMARY\\OTHER\\SEGMENTATION", "Tumour Report"),
+            "segmentation",
+        )
+
+    def test_cli_series_lookup_prefers_dcm_series_id_over_image_set_id(self):
+        from ge_dataapps import cli, manifest as mmod
+
+        exams = [{"exam_id": 1, "dcm_exam_id": "100", "exam_uid": "1.2.3", "patient_name": "P"}]
+        series = [
+            {"image_set_id": 500, "dcm_series_id": "3", "series_description": "Input T1", "role": "t1w"},
+            {"image_set_id": 12, "dcm_series_id": "500", "series_description": "Derived 500", "role": "derived"},
+        ]
+        m = mmod.load_manifest("n4")
+        args = mock.MagicMock()
+        args.selection_file = None
+        args.exam = "1"
+        args.series = "500"
+        args.role = []
+        args.mag_series = None
+        args.phase_series = None
+        args.real_series = None
+        args.imag_series = None
+
+        with mock.patch.object(ge_db, "list_exams", return_value=exams), \
+             mock.patch.object(ge_db, "list_series", return_value=series):
+            _, role_map = cli._resolve_exam_and_roles(m, args)
+        self.assertEqual(role_map["mr_volume"]["image_set_id"], 12)
+        self.assertEqual(role_map["mr_volume"]["dcm_series_id"], "500")
+
+    def test_launch_gui_detection(self):
+        from ge_dataapps import launch
+
+        self.assertTrue(launch._is_gui_invocation([]))
+        self.assertTrue(launch._is_gui_invocation(["--app", "qsmxt"]))
+        self.assertTrue(launch._is_gui_invocation(["--app", "qsmxt", "/usr/tmp/sdc_selection"]))
+        self.assertFalse(launch._is_gui_invocation(["--cli", "--app", "qsmxt"]))
+        self.assertFalse(launch._is_gui_invocation(["--self-check", "qsmxt"]))
+        self.assertFalse(launch._is_gui_invocation(["--list-apps"]))
+        self.assertFalse(launch._is_gui_invocation(["--exam=3", "--app", "qsmxt"]))
+
 
 if __name__ == "__main__":
     unittest.main()

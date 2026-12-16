@@ -31,3 +31,20 @@ jobs:
 
       - name: Smoke-test offline bundle packager (probe)
         run: python3 scripts/package_offline_bundle.py --app probe --tag ci --out-dir dist/ci
+
+  test-no-scipy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies (no SciPy — MR30.1 parity)
+        run: python3 -m pip install --no-cache-dir numpy pydicom
+
+      - name: Run unit tests without SciPy
+        run: python3 -m unittest discover -s tests -v

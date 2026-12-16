@@ -70,6 +70,8 @@ def run_sql_rows(sql):
         stderr=subprocess.PIPE,
         env=env,
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
     )
     stdout, stderr = proc.communicate(timeout=60)
     if proc.returncode != 0:
@@ -109,7 +111,7 @@ def list_exams():
             continue
         exams.append({
             "exam_id": int(cols[0]),
-            "patient_id": int(cols[1]),
+            "patient_id": int(cols[1] or 0),
             "dcm_exam_id": cols[2],
             "patient_name": cols[3],
             "patient_dcm_id": cols[4],
@@ -201,12 +203,18 @@ def _classify_series_role(image_type, series_desc, sample_dicom_path=None, sampl
     it_tokens = [t.strip().upper() for t in (image_type or "").replace("/", "\\").split("\\") if t.strip()]
 
     if "DERIVED" in it_tokens:
-        if "QC_REPORT" in it_tokens or "qc" in desc_l or "report" in desc_l:
+        if "QC_REPORT" in it_tokens:
             return "qc_report"
-        if "SEGMENTATION" in it_tokens or any(
+        if "SEGMENTATION" in it_tokens:
+            return "segmentation"
+        if re.search(r"\bqc\b", desc_l):
+            return "qc_report"
+        if any(
             k in desc_l for k in ("label", "mask", "seg", "parcellation", "lesion", "muscle", "tumour")
         ):
             return "segmentation"
+        if "report" in desc_l:
+            return "qc_report"
         if any(k in desc_l for k in ("qsmxt", "qsm ppb", "qsm (", "suscept", "chimap")):
             return "qsm"
         return "derived"
@@ -357,6 +365,8 @@ def extract_series_paths_via_pathextract(dcm_exam_id, dcm_series_id):
         stderr=subprocess.PIPE,
         env=_sdc_env(),
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
     )
     stdout, _ = proc.communicate(timeout=60)
     return _parse_pathextract_output(stdout, pool_root=SDC_IMAGE_POOL)
@@ -606,17 +616,37 @@ def auto_select_qsm_roles(series_list, preferred_series_ids=None):
     return {"magnitude": mag, "phase": phs, "real": real_s, "imaginary": imag_s}
 
 
-def next_series_number(series_list, base=900):
+def default_series_base():
+    """Return default starting SeriesNumber for derived outputs (default 500, overridable via GE_DATAAPPS_SERIES_BASE)."""
+    raw = os.environ.get("GE_DATAAPPS_SERIES_BASE", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 500
+
+
+def allocate_series_numbers(series_list, count=1, base=None):
+    """Allocate `count` contiguous free SeriesNumbers >= base with zero gap collisions."""
+    n = max(1, int(count))
+    start = default_series_base() if base is None else max(1, int(base))
     used = set()
     for s in series_list:
         try:
             used.add(int(s.get("dcm_series_id", 0)))
         except (ValueError, TypeError):
             pass
-    candidate = base
-    while candidate in used:
+    candidate = start
+    while any((candidate + i) in used for i in range(n)):
         candidate += 1
-    return candidate
+    return [candidate + i for i in range(n)]
+
+
+def next_series_number(series_list, base=None):
+    return allocate_series_numbers(series_list, count=1, base=base)[0]
 
 
 def _install_via_sdcopen(
@@ -738,6 +768,8 @@ def _install_via_dbexpress(dicom_dir, dicom_files, log_cb=None):
         stderr=subprocess.STDOUT,
         env=_sdc_env(),
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
     )
     output, _ = proc.communicate(timeout=300)
     normalized = output.replace("\r", "\n")

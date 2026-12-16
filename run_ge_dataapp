@@ -13,7 +13,8 @@ export PATH="/usr/local/bin:/export/home/sdc/.qsmxt/bin:/export/home/sdc/nuevo/s
 export NUEVO_HOME="${NUEVO_HOME:-/export/home/sdc/nuevo}"
 export SDCHOME="${SDCHOME:-/export/home/sdc}"
 export SDCUSER="${SDCUSER:-sdc}"
+export PYTHONIOENCODING=utf-8
 export SDC_IMAGE_POOL="${SDC_IMAGE_POOL:-/export/home1/sdc_image_pool}"
 export SdC_IMAGE_POOL="${SdC_IMAGE_POOL:-/export/home1/sdc_image_pool}"
 
-exec /usr/bin/python3 -m ge_dataapps.cli "$@"
+exec /usr/bin/python3 -m ge_dataapps.launch "$@"

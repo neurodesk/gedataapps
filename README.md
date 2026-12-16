@@ -53,19 +53,25 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ### Option A: Self-Contained Bundle Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.3-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.3-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz.sha256
 
 # 2. Extract and run the installer (as root)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.3-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.3-linux-x64
+tar -xzf neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.4-linux-x64
 sudo ./install.sh
 ```
 
 Installing multiple per-app bundles on the same GE host safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs a `--self-check`.
+
+> **Platform notes (MR30.1 / MR31.0):**
+> - Derived series numbers default to base `500` (configurable via `GE_DATAAPPS_SERIES_BASE`).
+> - GUI startup errors and tracebacks are logged to `/tmp/neurodesk_ge_dataapp_<uid>.log` (`0600`).
+> - **GE MR30.1:** Engines load lazily and `nifti_dicom` includes a pure-NumPy resampling fallback so the GUI, **QSMxT** (static `musl` binary), and **Neurodesk Probe** run without `scipy`. Note that some `neurodesk/webapps` CLI launchers require `glibc >= 2.32` (MR31.0 / SLES 15 SP4+), and **QIBA MSK** requires `scipy`.
+> - **`synthsr`:** The upstream `synthsr` Linux x64 binary may trigger `SIGILL` on virtualized CPUs lacking required SIMD instruction flags (e.g. AVX2 in VirtualBox); check `/proc/cpuinfo` flags on the host.
 
 ### Option B: Developer Source Install (Online GE VM)
 

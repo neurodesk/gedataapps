@@ -9,6 +9,7 @@ import traceback
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
@@ -116,13 +117,16 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         GLib.idle_add(self._load_database)
 
     def _apply_css(self):
-        provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
-        screen = Gdk.Screen.get_default()
-        if screen is not None:
-            Gtk.StyleContext.add_provider_for_screen(
-                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-            )
+        try:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+        except Exception:
+            pass
 
     def _on_map_raise(self, _widget, _event):
         def _raise_fvwm():
@@ -364,16 +368,28 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
     def _load_database(self):
         self.exam_combo.remove_all()
         self.exams = []
-        try:
-            self.exams = ge_db.list_exams()
-        except Exception as exc:
-            self._append_log("ERROR reading GE database: {0}".format(exc))
-            self.status_label.set_text("Database error: {0}".format(exc))
+        self.status_label.set_text("Loading GE Image Database...")
+
+        def _worker():
+            try:
+                exams = ge_db.list_exams()
+                sel = ge_db.parse_selection_file(self.selection_file)
+                GLib.idle_add(self._apply_loaded_database, exams, sel, None)
+            except Exception as exc:
+                GLib.idle_add(self._apply_loaded_database, [], None, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return False
+
+    def _apply_loaded_database(self, exams, sel, error_msg):
+        if error_msg:
+            self._append_log("ERROR reading GE database: {0}".format(error_msg))
+            self.status_label.set_text("Database error: {0}".format(error_msg))
             return False
 
-        sel = ge_db.parse_selection_file(self.selection_file)
-        self._preferred_series_ids = sel["image_set_ids"]
-        if sel["paths"]:
+        self.exams = exams
+        self._preferred_series_ids = sel["image_set_ids"] if sel else []
+        if sel and sel["paths"]:
             self._append_log("Loaded GE Browser selection (exam_id={0}, series_ids={1})".format(
                 sel["exam_id"], sel["image_set_ids"]
             ))
@@ -385,9 +401,10 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
                 dt=ex["exam_date"] or "n/a", cnt=ex["image_count"],
             )
             self.exam_combo.append(str(ex["exam_id"]), label)
-            if sel["exam_id"] == ex["exam_id"] or (sel["study_uid"] and sel["study_uid"] == ex["exam_uid"]):
+            if sel and (sel["exam_id"] == ex["exam_id"] or (sel["study_uid"] and sel["study_uid"] == ex["exam_uid"])):
                 sel_idx = idx
 
+        self.status_label.set_text("Ready ({0} exam(s) loaded)".format(len(self.exams)))
         if self.exams:
             self.exam_combo.set_active(sel_idx)
         return False
@@ -398,17 +415,33 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         self.current_series = []
         if not eid:
             return
-        try:
-            self.current_series = ge_db.list_series(int(eid))
-        except Exception as exc:
-            self._append_log("ERROR listing series: {0}".format(exc))
-            return
+        target_eid = int(eid)
+        self._active_exam_req = target_eid
+
+        def _worker():
+            try:
+                series = ge_db.list_series(target_eid)
+                GLib.idle_add(self._apply_loaded_series, target_eid, series, None)
+            except Exception as exc:
+                GLib.idle_add(self._apply_loaded_series, target_eid, [], str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_loaded_series(self, target_eid, series, error_msg):
+        if getattr(self, "_active_exam_req", None) != target_eid:
+            return False
+        if error_msg:
+            self._append_log("ERROR listing series: {0}".format(error_msg))
+            return False
+        self.series_store.clear()
+        self.current_series = series
         for s in self.current_series:
             self.series_store.append([
                 s["image_set_id"], s["dcm_series_id"], s["series_description"],
                 s["image_type"], s["image_count"], s["role"].upper(),
             ])
         self._populate_role_combos()
+        return False
 
     def _set_running(self, running):
         self.run_btn.set_sensitive(not running)

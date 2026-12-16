@@ -15,7 +15,14 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from ge_dataapps import ge_db, manifest as mmod
-from ge_dataapps.engines import qsmxt as qsmxt_engine
+
+try:
+    from ge_dataapps.engines import qsmxt as qsmxt_engine
+
+    HAS_QSMXT_DEPS = True
+except ImportError:
+    qsmxt_engine = None
+    HAS_QSMXT_DEPS = False
 
 
 class _FakeTag(object):
@@ -38,6 +45,7 @@ class _FakeDataset(object):
         return default
 
 
+@unittest.skipUnless(HAS_QSMXT_DEPS, "numpy/pydicom required")
 class TestQsmxtRealImagSupport(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="test_qsmxt_ri_")
@@ -313,6 +321,7 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--qsm-algorithm") + 1], "star")
         self.assertEqual(cmd[cmd.index("--dicom-outputs") + 1], "chimap,swi,minip,t2starmap")
         self.assertEqual([c[0] for c in observed["prep_calls"]], ["chimap", "swi", "minip", "t2starmap"])
+        self.assertEqual([c[1] for c in observed["prep_calls"]], [500, 501, 502, 503])
         self.assertTrue(observed["prep_calls"][0][2].startswith("QSMxT QSM STAR ppb"))
         self.assertTrue(observed["prep_calls"][1][2].startswith("QSMxT SWI ("))
         self.assertTrue(observed["prep_calls"][2][2].startswith("QSMxT SWI minIP ("))
@@ -428,6 +437,121 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
         self.assertAlmostEqual(res_f[0, 1], 32.0, places=1)
         self.assertAlmostEqual(res_f[1, 0], 65.0, places=1)
         self.assertAlmostEqual(res_f[1, 1], 409.5, places=1)
+
+    def test_prepare_dicoms_aligns_ap_flip_and_prevents_t2star_double_flip(self):
+        import struct
+        import numpy as np
+        import pydicom
+        from pydicom.dataset import FileDataset, FileMetaDataset
+        from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
+
+        def _make_geom_dcm(path, arr_u16, slope, intercept, iop, ipp, ps):
+            fm = FileMetaDataset()
+            fm.MediaStorageSOPClassUID = MRImageStorage
+            fm.MediaStorageSOPInstanceUID = generate_uid()
+            fm.TransferSyntaxUID = ExplicitVRLittleEndian
+            fm.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+            ds = FileDataset(path, {}, file_meta=fm, preamble=b"\x00" * 128)
+            ds.SOPClassUID = MRImageStorage
+            ds.SOPInstanceUID = fm.MediaStorageSOPInstanceUID
+            ds.Modality = "MR"
+            ds.Rows, ds.Columns = arr_u16.shape
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.BitsAllocated = 16
+            ds.BitsStored = 16
+            ds.HighBit = 15
+            ds.PixelRepresentation = 0
+            ds.RescaleSlope = str(slope)
+            ds.RescaleIntercept = str(intercept)
+            ds.ImageOrientationPatient = [str(x) for x in iop]
+            ds.ImagePositionPatient = [str(x) for x in ipp]
+            ds.PixelSpacing = [str(x) for x in ps]
+            ds.PixelData = arr_u16.tobytes()
+            ds.is_little_endian = True
+            ds.is_implicit_VR = False
+            ds.save_as(path, write_like_original=False)
+
+        ref_ds = _FakeDataset()
+        ref_ds.ImageOrientationPatient = ["1.0", "0.0", "0.0", "0.0", "1.0", "0.0"]
+        ref_ds.PatientPosition = "HFS"
+
+        # 1) Upstream QSM chi map emitted with RAS-axial 180-deg flip IOP=[-1,0,0,0,-1,0]
+        # Asymmetric 3x4 array with unequal spacing (row_sp=0.8, col_sp=1.2)
+        chi_ppm = np.array([
+            [0.010, 0.020, 0.030, 0.040],
+            [0.050, 0.060, 0.070, 0.080],
+            [0.090, 0.100, 0.110, 0.120],
+        ], dtype=np.float64)
+        u16_in = np.rint(chi_ppm * 10000.0).astype(np.uint16)
+        chi_in = os.path.join(self.tmp, "chi_flipped.dcm")
+        iop_in = [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]
+        ipp_in = [10.0, 20.0, 30.0]
+        ps_in = [0.8, 1.2]
+        _make_geom_dcm(chi_in, u16_in, slope=1e-4, intercept=0.0, iop=iop_in, ipp=ipp_in, ps=ps_in)
+
+        _, chi_out = qsmxt_engine._prepare_dicoms_for_ge_db(
+            [chi_in], os.path.join(self.tmp, "chi_aligned"), ref_ds, 500, "QSMxT QSM RTS ppb", output_kind="chimap"
+        )
+        ds_chi = pydicom.dcmread(chi_out[0])
+        self.assertEqual(ds_chi.PatientPosition, "HFS")
+        iop_out = np.array([float(x) for x in ds_chi.ImageOrientationPatient])
+        ipp_out = np.array([float(x) for x in ds_chi.ImagePositionPatient])
+        ps_out = [float(x) for x in ds_chi.PixelSpacing]
+        self.assertTrue(np.allclose(iop_out, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], atol=1e-5))
+        # Physical position of every pixel must carry the exact same susceptibility value
+        ppb_out = ds_chi.pixel_array.astype(np.float64) * float(ds_chi.RescaleSlope) + float(ds_chi.RescaleIntercept)
+        for r in range(3):
+            for c in range(4):
+                # 180-deg flip maps (r, c) -> (2-r, 3-c)
+                self.assertAlmostEqual(ppb_out[2 - r, 3 - c], chi_ppm[r, c] * 1000.0, places=1)
+                p_old = np.array(ipp_in) + c * ps_in[1] * np.array(iop_in[:3]) + r * ps_in[0] * np.array(iop_in[3:])
+                p_new = ipp_out + (3 - c) * ps_out[1] * iop_out[:3] + (2 - r) * ps_out[0] * iop_out[3:]
+                self.assertTrue(np.allclose(p_old, p_new, atol=1e-4))
+
+        # 2) T2* float32 NIfTI resampling + alignment must NOT double-flip!
+        # Identity RAS affine: RAS = [i, j, k] -> LPS = [-i, -j, k]
+        nii_path = os.path.join(self.tmp, "t2_asym.nii")
+        vol = np.zeros((3, 2, 1), dtype=np.float32)  # (nx=3, ny=2, nz=1)
+        vol[0, 0, 0] = 0.025  # LPS (0, 0, 0)
+        vol[1, 0, 0] = 0.045  # LPS (-1, 0, 0)
+        vol[2, 0, 0] = 0.065  # LPS (-2, 0, 0)
+        vol[0, 1, 0] = 0.085  # LPS (0, -1, 0)
+        vol[1, 1, 0] = 0.105  # LPS (-1, -1, 0)
+        vol[2, 1, 0] = 0.125  # LPS (-2, -1, 0)
+        hdr = bytearray(348)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, 3, 2, 1, 1, 1, 1, 1)
+        struct.pack_into("<hh", hdr, 70, 16, 32)
+        struct.pack_into("<8f", hdr, 76, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<f", hdr, 112, 1.0)
+        struct.pack_into("<hh", hdr, 252, 0, 1)
+        struct.pack_into("<4f", hdr, 280, 1.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, 1.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 1.0, 0.0)
+        hdr[344:348] = b"n+1\x00"
+        with open(nii_path, "wb") as fh:
+            fh.write(hdr + b"\x00\x00\x00\x00" + vol.tobytes(order="F"))
+
+        t2_in = os.path.join(self.tmp, "t2_flipped.dcm")
+        _make_geom_dcm(t2_in, np.zeros((2, 3), dtype=np.uint16), 1.0, 0.0, [-1, 0, 0, 0, -1, 0], [0, 0, 0], [1, 1])
+        _, t2_out = qsmxt_engine._prepare_dicoms_for_ge_db(
+            [t2_in], os.path.join(self.tmp, "t2_aligned"), ref_ds, 501, "QSMxT T2* ms",
+            output_kind="t2starmap", source_nifti_path=nii_path,
+        )
+        ds_t2 = pydicom.dcmread(t2_out[0])
+        iop_t2 = np.array([float(x) for x in ds_t2.ImageOrientationPatient])
+        ipp_t2 = np.array([float(x) for x in ds_t2.ImagePositionPatient])
+        self.assertTrue(np.allclose(iop_t2, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], atol=1e-5))
+        self.assertTrue(np.allclose(ipp_t2, [-2.0, -1.0, 0.0], atol=1e-5))
+        ms_t2 = ds_t2.pixel_array.astype(np.float64) * float(ds_t2.RescaleSlope) + float(ds_t2.RescaleIntercept)
+        # Pixel (r=0, c=0) is at LPS (-2, -1, 0) -> vol[2, 1, 0] = 125.0 ms
+        # Pixel (r=1, c=2) is at LPS (0, 0, 0) -> vol[0, 0, 0] = 25.0 ms
+        self.assertAlmostEqual(ms_t2[0, 0], 125.0, places=1)
+        self.assertAlmostEqual(ms_t2[0, 2], 85.0, places=1)
+        self.assertAlmostEqual(ms_t2[1, 0], 65.0, places=1)
+        self.assertAlmostEqual(ms_t2[1, 2], 25.0, places=1)
 
 
 if __name__ == "__main__":

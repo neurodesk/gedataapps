@@ -356,6 +356,8 @@ def run_self_check(app_id, bundles_dir=None, apps_dir=None):
         stderr=subprocess.STDOUT,
         env=env,
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
     )
     out, _ = proc.communicate(timeout=120)
     return {"app_id": app_id, "ok": proc.returncode == 0, "returncode": proc.returncode, "output": out.strip()}

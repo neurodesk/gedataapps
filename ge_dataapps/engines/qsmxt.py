@@ -51,7 +51,14 @@ def _run_dcm2niix(dcm2niix, dicom_dir, out_dir, prefix, log_cb=None):
     cmd = [dcm2niix, "-z", "n", "-b", "y", "-f", prefix, "-o", out_dir, dicom_dir]
     if log_cb:
         log_cb("Running: " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     stdout, _ = proc.communicate(timeout=600)
     if log_cb:
         for line in stdout.splitlines():
@@ -207,7 +214,7 @@ def _prepare_dicoms_for_ge_db(
     copy_attrs = [
         "StudyInstanceUID", "FrameOfReferenceUID", "PatientName", "PatientID",
         "StudyID", "StudyDate", "StudyTime", "StudyDescription",
-        "AccessionNumber", "PatientBirthDate", "PatientSex",
+        "AccessionNumber", "PatientBirthDate", "PatientSex", "PatientPosition",
     ]
     kind = output_kind
     if kind is None:
@@ -249,18 +256,16 @@ def _prepare_dicoms_for_ge_db(
     for src in dicom_files:
         ds = pydicom.dcmread(src)
         datasets.append(ds)
-        try:
-            if nii_vol is not None and nii_inv_affine is not None and hasattr(ds, "ImagePositionPatient") and hasattr(ds, "ImageOrientationPatient"):
-                arr, _, _ = nifti_dicom._resample_volume_to_dicom_slice(nii_vol, nii_inv_affine, ds, order=0)
-            else:
-                raw = ds.pixel_array.astype(np.float64)
-                slope = float(getattr(ds, "RescaleSlope", 1.0))
-                intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-                arr = raw * slope + intercept
-            arr = np.where(np.isfinite(arr), arr, 0.0)
-            rescaled_slices.append(arr)
-        except Exception:
-            rescaled_slices.append(None)
+        # Resample unquantized float NIfTI FIRST using ds's original upstream IOP/IPP (avoid double-flip)
+        if nii_vol is not None and nii_inv_affine is not None and hasattr(ds, "ImagePositionPatient") and hasattr(ds, "ImageOrientationPatient"):
+            arr, _, _ = nifti_dicom._resample_volume_to_dicom_slice(nii_vol, nii_inv_affine, ds, order=0)
+        else:
+            raw = ds.pixel_array.astype(np.float64)
+            slope = float(getattr(ds, "RescaleSlope", 1.0))
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+            arr = raw * slope + intercept
+        arr = np.where(np.isfinite(arr), arr, 0.0)
+        rescaled_slices.append(arr)
 
     vol_scale = None
     vol_wc = None
@@ -291,6 +296,7 @@ def _prepare_dicoms_for_ge_db(
             if nz.size > 0 and float(np.median(nz)) > 5.0:
                 t2star_scale_to_ms = 1.0  # already in milliseconds
 
+    src_iop = getattr(ref_ds, "ImageOrientationPatient", None)
     out_files = []
     for idx, (ds, val) in enumerate(zip(datasets, rescaled_slices), 1):
         for attr in copy_attrs:
@@ -304,46 +310,68 @@ def _prepare_dicoms_for_ge_db(
         if not getattr(ds, "Modality", None):
             ds.Modality = "MR"
 
-        if val is not None:
-            try:
-                if kind == "chimap":
-                    # Store QSM chi maps in 12-bit-in-16-bit unsigned ppb (ppm*1000 + 2048) with W=300 L=0
-                    u16 = np.clip(np.rint(val * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
-                    r_slope, r_int, r_type, wc, ww = "1", "-2048", "PPB", "0", "300"
-                elif kind == "t2starmap":
-                    # Store T2* in 12-bit unsigned at 0.1 ms precision (0..409.5 ms), clinical window 0..100 ms
-                    t2s_ms = np.clip(val * t2star_scale_to_ms, 0.0, 409.5)
-                    u16 = np.clip(np.rint(t2s_ms * 10.0), 0.0, 4095.0).astype(np.uint16)
-                    r_slope, r_int, r_type, wc, ww = "0.1", "0", "MS", "50", "100"
-                elif kind == "r2starmap":
-                    # Store R2* in 12-bit unsigned at 0.1 Hz precision (0..409.5 Hz), clinical window 0..70 Hz
-                    r2s_hz = np.clip(val, 0.0, 409.5)
-                    u16 = np.clip(np.rint(r2s_hz * 10.0), 0.0, 4095.0).astype(np.uint16)
-                    r_slope, r_int, r_type, wc, ww = "0.1", "0", "HZ", "35", "70"
-                elif kind in ("swi", "minip"):
-                    # Store SWI / minIP in 12-bit unsigned with consistent 3D volume-wide scaling & windowing
-                    u16 = np.clip(np.rint(val * (vol_scale or 1.0)), 0.0, 4095.0).astype(np.uint16)
-                    r_slope, r_int, r_type = "1", "0", "US"
-                    wc, ww = vol_wc or "2048", vol_ww or "4095"
-                else:
-                    u16 = None
+        # Compute encoded pixel array and aligned geometry atomically so headers & pixels never diverge
+        reencode_meta = None
+        if kind == "chimap":
+            # Store QSM chi maps in 12-bit-in-16-bit unsigned ppb (ppm*1000 + 2048) with W=300 L=0
+            px_out = np.clip(np.rint(val * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+            reencode_meta = ("1", "-2048", "PPB", "0", "300")
+        elif kind == "t2starmap":
+            # Store T2* in 12-bit unsigned at 0.1 ms precision (0..409.5 ms), clinical window 0..100 ms
+            t2s_ms = np.clip(val * t2star_scale_to_ms, 0.0, 409.5)
+            px_out = np.clip(np.rint(t2s_ms * 10.0), 0.0, 4095.0).astype(np.uint16)
+            reencode_meta = ("0.1", "0", "MS", "50", "100")
+        elif kind == "r2starmap":
+            # Store R2* in 12-bit unsigned at 0.1 Hz precision (0..409.5 Hz), clinical window 0..70 Hz
+            r2s_hz = np.clip(val, 0.0, 409.5)
+            px_out = np.clip(np.rint(r2s_hz * 10.0), 0.0, 4095.0).astype(np.uint16)
+            reencode_meta = ("0.1", "0", "HZ", "35", "70")
+        elif kind in ("swi", "minip"):
+            # Store SWI / minIP in 12-bit unsigned with consistent 3D volume-wide scaling & windowing
+            px_out = np.clip(np.rint(val * (vol_scale or 1.0)), 0.0, 4095.0).astype(np.uint16)
+            reencode_meta = ("1", "0", "US", vol_wc or "2048", vol_ww or "4095")
+        else:
+            px_out = np.asarray(ds.pixel_array)
 
-                if u16 is not None:
-                    ds.PixelData = u16.tobytes()
-                    ds.BitsAllocated = 16
-                    ds.BitsStored = 12
-                    ds.HighBit = 11
-                    ds.PixelRepresentation = 0
-                    ds.PhotometricInterpretation = "MONOCHROME2"
-                    ds.RescaleSlope = r_slope
-                    ds.RescaleIntercept = r_int
-                    ds.RescaleType = r_type
-                    ds.WindowCenter = wc
-                    ds.WindowWidth = ww
-                    ds.add_new((0x0028, 0x0106), "US", int(u16.min()))
-                    ds.add_new((0x0028, 0x0107), "US", int(u16.max()))
-            except Exception:
-                pass
+        new_geom = None
+        if (
+            src_iop is not None
+            and hasattr(ds, "ImageOrientationPatient")
+            and hasattr(ds, "ImagePositionPatient")
+            and hasattr(ds, "PixelSpacing")
+        ):
+            px_out, new_iop, new_ipp, new_ps = nifti_dicom.align_slice_orientation(
+                px_out,
+                ds.ImageOrientationPatient,
+                ds.ImagePositionPatient,
+                ds.PixelSpacing,
+                src_iop=src_iop,
+            )
+            new_geom = (new_iop, new_ipp, new_ps)
+
+        ds.PixelData = np.ascontiguousarray(px_out).tobytes()
+        ds.Rows = int(px_out.shape[0])
+        ds.Columns = int(px_out.shape[1])
+        if new_geom is not None:
+            new_iop, new_ipp, new_ps = new_geom
+            ds.ImageOrientationPatient = ["{0:.6f}".format(float(x)) for x in new_iop]
+            ds.ImagePositionPatient = ["{0:.6f}".format(float(x)) for x in new_ipp]
+            ds.PixelSpacing = ["{0:.6f}".format(float(new_ps[0])), "{0:.6f}".format(float(new_ps[1]))]
+
+        if reencode_meta is not None:
+            r_slope, r_int, r_type, wc, ww = reencode_meta
+            ds.BitsAllocated = 16
+            ds.BitsStored = 12
+            ds.HighBit = 11
+            ds.PixelRepresentation = 0
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.RescaleSlope = r_slope
+            ds.RescaleIntercept = r_int
+            ds.RescaleType = r_type
+            ds.WindowCenter = wc
+            ds.WindowWidth = ww
+            ds.add_new((0x0028, 0x0106), "US", int(px_out.min()))
+            ds.add_new((0x0028, 0x0107), "US", int(px_out.max()))
 
         new_sop_uid = generate_uid()
         ds.SOPInstanceUID = new_sop_uid
@@ -580,7 +608,15 @@ def run(
 
         _prog(0.15, "Running QSMxT reconstruction...")
         _log("Running: " + " ".join(cmd))
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
         cur_p = 0.15
         for raw_line in iter(proc.stdout.readline, ""):
             if cancel_event is not None and cancel_event.is_set():
@@ -613,7 +649,7 @@ def run(
         exported_dirs.sort(key=lambda item: (order_map.get(_classify_exported_output(item[0]), 5), item[0]))
 
         existing = ge_db.list_series(exam_info["exam_id"])
-        next_ser = ge_db.next_series_number(existing, base=900)
+        allocated_snums = ge_db.allocate_series_numbers(existing, count=len(exported_dirs))
         base_desc = (primary_series.get("series_description") or "").strip()
         alg_label = qsm_alg.upper() if (qsm_alg and qsm_alg != "default") else ""
         imported = []
@@ -633,7 +669,7 @@ def run(
             else:
                 sfx = os.path.basename(src_dir)[:20]
             desc = "QSMxT {0} ({1})".format(sfx, base_desc)[:64] if base_desc else "QSMxT {0}".format(sfx)[:64]
-            snum = next_ser + idx
+            snum = allocated_snums[idx]
             ge_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(snum))
             src_nii = _find_matching_nifti(out_dir, kind)
             suid, _ = _prepare_dicoms_for_ge_db(
