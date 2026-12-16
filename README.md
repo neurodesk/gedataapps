@@ -53,15 +53,15 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ### Option A: Self-Contained Bundle Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz.sha256
 
 # 2. Extract and run the installer (as root)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.4-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.4-linux-x64
+tar -xzf neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.5-linux-x64
 sudo ./install.sh
 ```
 
