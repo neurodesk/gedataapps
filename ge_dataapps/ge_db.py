@@ -583,7 +583,7 @@ def auto_select_qsm_roles(series_list, preferred_series_ids=None):
 
     # 1. User explicitly selected a combined complex series (e.g., GE SWAN Mag+Real+Imag)
     if pref_complex is not None:
-        return {"magnitude": pref_complex, "phase": None, "real": None, "imaginary": None}
+        return {"complex": pref_complex, "magnitude": None, "phase": None, "real": None, "imaginary": None}
 
     # 2. Separate Real + Imaginary pair (preferred by selection, or when no Mag+Phase pair exists)
     if reals and imags and (pref_ri or not (mags and phases)):
@@ -598,22 +598,22 @@ def auto_select_qsm_roles(series_list, preferred_series_ids=None):
                 (m for m in mags if m.get("image_count") == real_s.get("image_count")),
                 None,
             )
-        return {"magnitude": matched_mag, "phase": None, "real": real_s, "imaginary": imag_s}
+        return {"complex": None, "magnitude": matched_mag, "phase": None, "real": real_s, "imaginary": imag_s}
 
     # 3. Standard separate Magnitude + Phase pair
     if mags and phases and (pref_mp or not complexes):
         mag, phs = auto_select_mag_phase(series_list, preferred)
-        return {"magnitude": mag, "phase": phs, "real": None, "imaginary": None}
+        return {"complex": None, "magnitude": mag, "phase": phs, "real": None, "imaginary": None}
 
     # 4. Combined single-series GE SWAN / Complex series (Mag+Real+Imag, Real+Imag, or Mag+Phase)
     if complexes:
-        return {"magnitude": complexes[0], "phase": None, "real": None, "imaginary": None}
+        return {"complex": complexes[0], "magnitude": None, "phase": None, "real": None, "imaginary": None}
 
     # 5. Partial fallback
     mag, phs = auto_select_mag_phase(series_list, preferred)
     real_s = _pick_series(reals, preferred)
     imag_s = _pick_series(imags, preferred)
-    return {"magnitude": mag, "phase": phs, "real": real_s, "imaginary": imag_s}
+    return {"complex": None, "magnitude": mag, "phase": phs, "real": real_s, "imaginary": imag_s}
 
 
 def default_series_base():

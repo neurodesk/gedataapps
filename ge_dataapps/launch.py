@@ -15,7 +15,7 @@ import traceback
 
 _CLI_FLAGS = {
     "--cli", "--list-apps", "--list-db", "--self-check", "--install-bundle",
-    "--exam", "--series", "--role", "--mag-series", "--phase-series",
+    "--exam", "--series", "--role", "--complex-series", "--mag-series", "--phase-series",
     "--real-series", "--imag-series", "--version", "-h", "--help",
 }
 

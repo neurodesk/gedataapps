@@ -213,6 +213,7 @@ class TestGeDb(unittest.TestCase):
         args.exam = "1"
         args.series = "500"
         args.role = []
+        args.complex_series = None
         args.mag_series = None
         args.phase_series = None
         args.real_series = None

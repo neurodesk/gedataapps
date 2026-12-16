@@ -209,7 +209,7 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
             res = qsmxt_engine.run(
                 manifest=manifest,
                 exam_info=exam_info,
-                role_series_map={"magnitude": series_info, "phase": None, "real": None, "imaginary": None},
+                role_series_map={"complex": series_info, "magnitude": None, "phase": None, "real": None, "imaginary": None},
                 resolved_options={"pipeline": "qsmxt-defaults", "qsm_algorithm": "rts", "fft_padding": "true", "export_swi": "false"},
             )
 

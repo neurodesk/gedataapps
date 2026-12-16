@@ -50,6 +50,8 @@ def _resolve_exam_and_roles(manifest, args):
     if args.series is not None:
         primary_role = next(iter(role_map.keys()), "primary")
         role_overrides.setdefault(primary_role, str(args.series))
+    if getattr(args, "complex_series", None) is not None:
+        role_overrides["complex"] = str(args.complex_series)
     if args.mag_series is not None:
         role_overrides["magnitude"] = str(args.mag_series)
     if args.phase_series is not None:
@@ -61,14 +63,21 @@ def _resolve_exam_and_roles(manifest, args):
 
     # For QSMxT, avoid leaking auto-assigned conflicting roles when user specifies explicit overrides
     if manifest.get("id") == "qsmxt" and role_overrides:
-        if ("real" in role_overrides or "imaginary" in role_overrides) and "phase" not in role_overrides:
+        if "complex" in role_overrides:
+            for k in ("magnitude", "phase", "real", "imaginary"):
+                if k not in role_overrides:
+                    role_map[k] = None
+        elif ("real" in role_overrides or "imaginary" in role_overrides) and "phase" not in role_overrides:
+            role_map["complex"] = None
             role_map["phase"] = None
             if "magnitude" not in role_overrides and args.series is None:
                 role_map["magnitude"] = None
         elif "phase" in role_overrides and "real" not in role_overrides and "imaginary" not in role_overrides:
+            role_map["complex"] = None
             role_map["real"] = None
             role_map["imaginary"] = None
-        elif args.series is not None and not any(k in role_overrides for k in ("phase", "real", "imaginary")):
+        elif ("magnitude" in role_overrides or args.series is not None) and not any(k in role_overrides for k in ("phase", "real", "imaginary")):
+            role_map["complex"] = None
             role_map["phase"] = None
             role_map["real"] = None
             role_map["imaginary"] = None
@@ -106,6 +115,7 @@ def main(argv=None):
     parser.add_argument("--role", action="append", default=[], help="Explicit role assignment: role_id=series_number (repeatable).")
     parser.add_argument("--opt", action="append", default=[], help="App option override: key=value (repeatable).")
     # Backwards-compatible QSMxT shortcuts
+    parser.add_argument("--complex-series", default=None, help="QSMxT combined complex / GE SWAN series number.")
     parser.add_argument("--mag-series", default=None, help="QSMxT magnitude (or combined complex) series number.")
     parser.add_argument("--phase-series", default=None, help="QSMxT phase series number.")
     parser.add_argument("--real-series", default=None, help="QSMxT real series number (for GE Real/Imaginary pairs).")
@@ -173,7 +183,7 @@ def main(argv=None):
     # Launch GTK3 GUI unless --cli or explicit headless selection flags were passed
     headless = args.cli or any([
         args.exam, args.series, args.role,
-        args.mag_series, args.phase_series, args.real_series, args.imag_series,
+        args.complex_series, args.mag_series, args.phase_series, args.real_series, args.imag_series,
     ])
     if not headless:
         from .gui import launch_gui

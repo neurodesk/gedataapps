@@ -118,9 +118,10 @@ class TestManifests(unittest.TestCase):
             },
         ]
 
-        # QSMxT should pick mag (1) and phase (2)
+        # QSMxT should pick mag (1) and phase (2), leaving complex=None
         qsm = mmod.load_manifest("qsmxt")
         qsm_roles = ge_db.auto_assign_roles(qsm, synthetic_series)
+        self.assertIsNone(qsm_roles["complex"])
         self.assertEqual(qsm_roles["magnitude"]["image_set_id"], 1)
         self.assertEqual(qsm_roles["phase"]["image_set_id"], 2)
         self.assertIsNone(qsm_roles["real"])
@@ -138,7 +139,8 @@ class TestManifests(unittest.TestCase):
             }
         ]
         swan_roles = ge_db.auto_assign_roles(qsm, ge_swan_series)
-        self.assertEqual(swan_roles["magnitude"]["image_set_id"], 9)
+        self.assertEqual(swan_roles["complex"]["image_set_id"], 9)
+        self.assertIsNone(swan_roles["magnitude"])
         self.assertIsNone(swan_roles["phase"])
         self.assertIsNone(swan_roles["real"])
         self.assertIsNone(swan_roles["imaginary"])
@@ -161,6 +163,7 @@ class TestManifests(unittest.TestCase):
             },
         ]
         ri_roles = ge_db.auto_assign_roles(qsm, ge_ri_series)
+        self.assertIsNone(ri_roles["complex"])
         self.assertIsNone(ri_roles["magnitude"])
         self.assertIsNone(ri_roles["phase"])
         self.assertEqual(ri_roles["real"]["image_set_id"], 10)

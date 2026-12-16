@@ -422,7 +422,7 @@ def run(
             raise RuntimeError("Cancelled by user.")
 
     selected_roles = []
-    for rid in ("magnitude", "phase", "real", "imaginary", "primary"):
+    for rid in ("complex", "magnitude", "phase", "real", "imaginary", "primary"):
         s = role_series_map.get(rid)
         if s is not None:
             selected_roles.append((rid, s))
@@ -445,7 +445,8 @@ def run(
             unique_series.append(entry)
 
     primary_series = (
-        role_series_map.get("magnitude")
+        role_series_map.get("complex")
+        or role_series_map.get("magnitude")
         or role_series_map.get("real")
         or role_series_map.get("primary")
         or unique_series[0]["series"]

@@ -310,9 +310,10 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
             roles = [{"id": "primary", "required": True}]
         for r in roles:
             rid = r["id"]
+            rlabel = r.get("label") or rid
             req_tag = "" if r.get("required", True) else " (optional)"
-            lbl = Gtk.Label(label="Input [{0}]{1}:".format(rid, req_tag), xalign=0)
-            lbl.set_size_request(150, -1)
+            lbl = Gtk.Label(label="Input [{0}]{1}:".format(rlabel, req_tag), xalign=0)
+            lbl.set_size_request(195, -1)
             combo = Gtk.ComboBoxText()
             combo.set_hexpand(True)
             grid.attach(lbl, 0, row, 1, 1)

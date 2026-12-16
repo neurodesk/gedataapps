@@ -15,9 +15,16 @@ max_series = 3
 allow_enhanced_mr = false
 
 [[inputs.roles]]
+id = "complex"
+label = "complex (combined SWAN)"
+required = false
+description_hints = ["swan", "qsm", "complex", "gre"]
+min_contrasts = 1
+
+[[inputs.roles]]
 id = "magnitude"
 required = false
-description_hints = ["mag", "qsm", "swan", "gre", "t2star", "complex"]
+description_hints = ["mag", "qsm", "swan", "gre", "t2star"]
 min_contrasts = 1
 
 [[inputs.roles]]
