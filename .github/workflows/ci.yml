@@ -69,5 +69,5 @@ jobs:
             python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py
             python3 scripts/package_offline_bundle.py --adapter --no-dcm2niix --tag ci --out-dir dist/ci-mr31
             python3 -c "import tarfile; tarfile.open(\"dist/ci-mr31/neurodesk-gedataapps-adapter-ci-linux-x64.tar.gz\").extractall(\"dist/ci-mr31\")"
-            python3 dist/ci-mr31/neurodesk-gedataapps-adapter-ci-linux-x64/run_ge_dataapp --self-check probe
+            bash dist/ci-mr31/neurodesk-gedataapps-adapter-ci-linux-x64/run_ge_dataapp --self-check probe
           '
