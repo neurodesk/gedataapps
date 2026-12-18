@@ -53,15 +53,15 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ### Option A: Self-Contained Bundle Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, and `install.sh`):
+Download the per-app `neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, `install.sh`, and `uninstall.sh`):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz.sha256
 
 # 2. Extract and run the installer (as root)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.5-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.5-linux-x64
+tar -xzf neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz
+cd neurodesk-gedataapps-<app>-v0.1.6-linux-x64
 sudo ./install.sh
 ```
 
@@ -69,7 +69,7 @@ Installing multiple per-app bundles on the same GE host safely merges each app i
 
 > **Platform notes (MR30.1 / MR31.0):**
 > - Derived series numbers default to base `500` (configurable via `GE_DATAAPPS_SERIES_BASE`).
-> - GUI startup errors and tracebacks are logged to `/tmp/neurodesk_ge_dataapp_<uid>.log` (`0600`).
+> - Each GUI or CLI processing run that enters execution saves a timestamped, mode-`0600` log file to `/opt/gehc/mr_neurodesk_dataapps/logs/` (falling back to `~/.neurodesk_ge_dataapps/logs` or a mode-`0700` temp directory if the install `logs/` folder is not writable; override with `--log-dir`, `--log-file`, `GE_DATAAPPS_LOG_DIR`, or disable with `--no-log-file`). Early CLI argument errors before processing starts are not written to a run log, logs are not auto-rotated, and repeated GUI runs with an explicit `--log-file` append to that file. Filenames and headers omit patient names, though log bodies contain exam/series numbers, series descriptions, DICOM UIDs, and tool output. Early GUI startup errors/tracebacks are also captured in `/tmp/neurodesk_ge_dataapp_<uid>.log` (`0600`).
 > - **GE MR30.1:** Engines load lazily and `nifti_dicom` includes a pure-NumPy resampling fallback so the GUI, **QSMxT** (static `musl` binary), and **Neurodesk Probe** run without `scipy`. Note that some `neurodesk/webapps` CLI launchers require `glibc >= 2.32` (MR31.0 / SLES 15 SP4+), and **QIBA MSK** requires `scipy`.
 > - **`synthsr`:** The upstream `synthsr` Linux x64 binary may trigger `SIGILL` on virtualized CPUs lacking required SIMD instruction flags (e.g. AVX2 in VirtualBox); check `/proc/cpuinfo` flags on the host.
 
@@ -86,6 +86,27 @@ Installing multiple per-app bundles on the same GE host safely merges each app i
 - Installs the suite to `/opt/gehc/mr_neurodesk_dataapps` (and keeps legacy `/opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp` working).
 - Generates clean per-app launchers in `/opt/gehc/mr_neurodesk_dataapps/bin/run_<app>` and registers **Neurodesk Apps** plus individual apps in GE Nuevo `Applications.xml` and `SdCApplications`.
 - Bundles are downloaded on demand and verified against pinned SHA-256 digests (`bundles/` is gitignored).
+
+### Uninstalling
+
+Every offline bundle includes `uninstall.sh`, which is also installed (root-owned) at `/opt/gehc/mr_neurodesk_dataapps/uninstall.sh`:
+
+```bash
+# Uninstall all Neurodesk GE Data Apps and unregister them from GE Nuevo Browser
+# (removes /opt/gehc/mr_neurodesk_dataapps including logs/, and legacy /opt/gehc/mr_qsmxt_dataapp):
+sudo /opt/gehc/mr_neurodesk_dataapps/uninstall.sh
+
+# Or uninstall a single app (leaves other installed apps and logs/ intact):
+sudo /opt/gehc/mr_neurodesk_dataapps/uninstall.sh --app qsmxt
+
+# Full uninstall while preserving saved processing logs under /opt/gehc/mr_neurodesk_dataapps/logs:
+sudo /opt/gehc/mr_neurodesk_dataapps/uninstall.sh --keep-logs
+
+# Custom install directory or skipping GE Nuevo addApp2System unregistration:
+sudo /opt/gehc/mr_neurodesk_dataapps/uninstall.sh --install-dir /custom/path --skip-ge-unregister
+```
+
+Note that a full uninstall deletes `<install-dir>/logs` by default unless `--keep-logs` is passed (any fallback logs written to `~/.neurodesk_ge_dataapps/logs` or `/tmp` are left untouched). After uninstalling, restart the GE scanner (or Nuevo Browser) for Data Apps menu changes to take effect.
 
 ## Usage on the GE VM
 
@@ -115,8 +136,11 @@ Installing multiple per-app bundles on the same GE host safely merges each app i
 # Run Brain Extraction (BET or SynthStrip) — writes both skull-stripped volume & binary mask
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app brain-extraction --exam 1 --series 5 --opt method=bet
 
-# Run QSMxT on Exam 1 (auto-detecting Magnitude & Phase or GE SWAN Real & Imaginary pairs; optional SWI/minIP/T2*/R2*)
-/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app qsmxt --exam 1 --opt qsm_algorithm=rts --opt fft_padding=true --opt export_swi=true --opt export_t2star=true
+# Run QSMxT on Exam 6376, combined GE SWAN Series 5 (QSM + SWI/minIP + T2*)
+/opt/gehc/mr_neurodesk_dataapps/run_qsmxt_dataapp --exam 6376 --series 5 --opt qsm_algorithm=rts --opt fft_padding=true --opt export_swi=true --opt export_t2star=true
+
+# Or auto-detect Magnitude & Phase / Real & Imaginary pairs on Exam 1 (custom log directory)
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app qsmxt --exam 1 --log-dir /tmp/qsmxt_logs --opt qsm_algorithm=rts --opt fft_padding=true --opt export_swi=true --opt export_t2star=true
 
 # Run de-identified GE DICOM probe on Exam 1
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --cli --app probe --exam 1

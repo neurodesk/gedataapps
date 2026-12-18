@@ -475,8 +475,8 @@ def run(
         )
         for e in unique_series
     ]
-    _log("Exam {0} ({1}): {2} | work={3}".format(
-        exam_info.get("dcm_exam_id"), exam_info.get("patient_name"),
+    _log("Exam {0}: {1} | work={2}".format(
+        exam_info.get("dcm_exam_id"),
         ", ".join(summary_parts), work_dir,
     ))
 

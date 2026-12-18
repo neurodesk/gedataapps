@@ -125,6 +125,9 @@ def main(argv=None):
     parser.add_argument("--fft-padding", action="store_true", help="QSMxT FFT padding shortcut.")
     parser.add_argument("--n-procs", type=int, default=min(4, os.cpu_count() or 4), help="CPU thread count.")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary work directory.")
+    parser.add_argument("--log-dir", default=None, help="Directory for per-run processing log files (default: <install_dir>/logs or $GE_DATAAPPS_LOG_DIR).")
+    parser.add_argument("--log-file", default=None, help="Explicit file path for this processing run's log.")
+    parser.add_argument("--no-log-file", action="store_true", help="Disable writing a per-run processing log file.")
     parser.add_argument("positional", nargs="*", help="Optional positional argument (e.g., SDC_SELECTION_FILE=...).")
 
     args = parser.parse_args(argv)
@@ -188,7 +191,14 @@ def main(argv=None):
     if not headless:
         from .gui import launch_gui
 
-        launch_gui(initial_app_id=args.app, selection_file=args.selection_file, bundles_dir=args.bundles_dir)
+        launch_gui(
+            initial_app_id=args.app,
+            selection_file=args.selection_file,
+            bundles_dir=args.bundles_dir,
+            log_dir=args.log_dir,
+            log_file=args.log_file,
+            save_log=(not args.no_log_file),
+        )
         return 0
 
     app_id = args.app or "qsmxt"
@@ -215,6 +225,9 @@ def main(argv=None):
         keep_workdir=args.keep_workdir,
         log_cb=lambda msg: print(msg, flush=True),
         progress_cb=lambda f, t: print("[{0:3d}%] {1}".format(int(f * 100), t), flush=True),
+        log_dir=args.log_dir,
+        log_file=args.log_file,
+        save_log=(not args.no_log_file),
     )
     print("\n=== Neurodesk GE Data App Summary ({0}) ===".format(app_id))
     print(json.dumps(res, indent=2))

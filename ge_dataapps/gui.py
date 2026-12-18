@@ -11,7 +11,7 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import __version__, ge_db, manifest as manifest_mod
 from .engines import run_app
@@ -83,8 +83,25 @@ textview, textview text {
 """
 
 
+def _ellipsize_combo(combo):
+    """Prevent long dropdown items from expanding the GTK window past screen bounds."""
+    try:
+        for cell in combo.get_cells():
+            cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+    except Exception:
+        pass
+
+
 class NeurodeskGEDataAppWindow(Gtk.Window):
-    def __init__(self, initial_app_id=None, selection_file=None, bundles_dir=None):
+    def __init__(
+        self,
+        initial_app_id=None,
+        selection_file=None,
+        bundles_dir=None,
+        log_dir=None,
+        log_file=None,
+        save_log=True,
+    ):
         self.manifests = {m["id"]: m for m in manifest_mod.load_all_manifests()}
         self.app_ids = sorted(self.manifests.keys())
         self.current_app_id = initial_app_id if initial_app_id in self.manifests else (
@@ -92,6 +109,9 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         )
         self.selection_file = selection_file
         self.bundles_dir = bundles_dir
+        self.log_dir = log_dir
+        self.log_file = log_file
+        self.save_log = save_log
 
         app_name = self.manifests[self.current_app_id]["ge"]["app_name"]
         title = "{0} - Neurodesk GE Data App".format(app_name) if initial_app_id else "Neurodesk - GE SIGNAWorks Data Apps"
@@ -152,8 +172,10 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         header.get_style_context().add_class("header-box")
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.title_lbl = Gtk.Label(label="Neurodesk GE Data Apps", xalign=0)
+        self.title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.title_lbl.get_style_context().add_class("title-label")
         self.subtitle_lbl = Gtk.Label(label="GE SIGNAWorks Database Integration - v{0}".format(__version__), xalign=0)
+        self.subtitle_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.subtitle_lbl.get_style_context().add_class("subtitle-label")
         title_box.pack_start(self.title_lbl, False, False, 0)
         title_box.pack_start(self.subtitle_lbl, False, False, 0)
@@ -174,6 +196,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         app_lbl.get_style_context().add_class("section-title")
         app_lbl.set_size_request(150, -1)
         self.app_combo = Gtk.ComboBoxText()
+        _ellipsize_combo(self.app_combo)
         for aid in self.app_ids:
             m = self.manifests[aid]
             self.app_combo.append(aid, "{0}  -  {1}".format(m["ge"]["app_name"], m["ge"]["description"]))
@@ -187,6 +210,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         exam_lbl = Gtk.Label(label="GE Database Exam:", xalign=0)
         exam_lbl.get_style_context().add_class("section-title")
         self.exam_combo = Gtk.ComboBoxText()
+        _ellipsize_combo(self.exam_combo)
         self.exam_combo.set_hexpand(True)
         self.exam_combo.connect("changed", self._on_exam_changed)
 
@@ -244,10 +268,17 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
 
         self.progress_bar = Gtk.ProgressBar()
         self.progress_bar.set_show_text(True)
+        self.progress_bar.set_ellipsize(Pango.EllipsizeMode.END)
         self.progress_bar.set_text("Ready")
         body.pack_start(self.progress_bar, False, False, 0)
 
         self.status_label = Gtk.Label(label="", xalign=0)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_line_wrap(True)
+        self.status_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.status_label.set_lines(2)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.set_max_width_chars(80)
         body.pack_start(self.status_label, False, False, 0)
 
         # Log view
@@ -271,6 +302,17 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
         self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
         return False
+
+    def _set_status(self, text, style_class=None, tooltip=None):
+        ctx = self.status_label.get_style_context()
+        ctx.remove_class("status-ok")
+        ctx.remove_class("status-err")
+        if style_class:
+            ctx.add_class(style_class)
+        display_text = " ".join(str(text or "").splitlines()).strip()
+        self.status_label.set_text(display_text)
+        tip = tooltip if tooltip is not None else (str(text) if text else None)
+        self.status_label.set_tooltip_text(tip)
 
     def _set_progress(self, frac, text):
         self.progress_bar.set_fraction(max(0.0, min(1.0, float(frac))))
@@ -315,6 +357,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
             lbl = Gtk.Label(label="Input [{0}]{1}:".format(rlabel, req_tag), xalign=0)
             lbl.set_size_request(195, -1)
             combo = Gtk.ComboBoxText()
+            _ellipsize_combo(combo)
             combo.set_hexpand(True)
             grid.attach(lbl, 0, row, 1, 1)
             grid.attach(combo, 1, row, 1, 1)
@@ -327,6 +370,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
             lbl = Gtk.Label(label="Option [{0}]:".format(name), xalign=0)
             lbl.set_size_request(150, -1)
             combo = Gtk.ComboBoxText()
+            _ellipsize_combo(combo)
             combo.set_hexpand(True)
             for val in opt.get("allowed_values", [opt["default"]]):
                 combo.append(str(val), str(val))
@@ -369,7 +413,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
     def _load_database(self):
         self.exam_combo.remove_all()
         self.exams = []
-        self.status_label.set_text("Loading GE Image Database...")
+        self._set_status("Loading GE Image Database...")
 
         def _worker():
             try:
@@ -385,7 +429,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
     def _apply_loaded_database(self, exams, sel, error_msg):
         if error_msg:
             self._append_log("ERROR reading GE database: {0}".format(error_msg))
-            self.status_label.set_text("Database error: {0}".format(error_msg))
+            self._set_status("Database error: {0}".format(error_msg), style_class="status-err")
             return False
 
         self.exams = exams
@@ -405,7 +449,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
             if sel and (sel["exam_id"] == ex["exam_id"] or (sel["study_uid"] and sel["study_uid"] == ex["exam_uid"])):
                 sel_idx = idx
 
-        self.status_label.set_text("Ready ({0} exam(s) loaded)".format(len(self.exams)))
+        self._set_status("Ready ({0} exam(s) loaded)".format(len(self.exams)))
         if self.exams:
             self.exam_combo.set_active(sel_idx)
         return False
@@ -468,17 +512,17 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
     def _on_install_done(self, aid, err):
         self._set_running(False)
         if err:
-            self.status_label.set_text("Bundle install failed: " + err)
+            self._set_status("Bundle install failed: " + err, style_class="status-err")
             self._append_log("ERROR installing bundle: " + err)
         else:
-            self.status_label.set_text("Bundle installed for '{0}'!".format(aid))
+            self._set_status("Bundle installed for '{0}'!".format(aid), style_class="status-ok")
             self._rebuild_app_controls()
         return False
 
     def _on_run_clicked(self, _btn):
         eid = self.exam_combo.get_active_id()
         if not eid:
-            self.status_label.set_text("Select an exam first.")
+            self._set_status("Select an exam first.")
             return
         exam_info = next((e for e in self.exams if str(e["exam_id"]) == eid), None)
         m = self.manifests[self.current_app_id]
@@ -488,7 +532,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
             sid = combo.get_active_id()
             if not sid:
                 if required:
-                    self.status_label.set_text("Please select a series for input '{0}'.".format(rid))
+                    self._set_status("Please select a series for input '{0}'.".format(rid))
                     return
                 role_map[rid] = None
             else:
@@ -499,9 +543,7 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
 
         self.cancel_event.clear()
         self._set_running(True)
-        self.status_label.get_style_context().remove_class("status-ok")
-        self.status_label.get_style_context().remove_class("status-err")
-        self.status_label.set_text("Running {0}...".format(m["ge"]["app_name"]))
+        self._set_status("Running {0}...".format(m["ge"]["app_name"]))
 
         def _worker():
             try:
@@ -514,6 +556,9 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
                     log_cb=lambda msg: GLib.idle_add(self._append_log, msg),
                     progress_cb=lambda f, t: GLib.idle_add(self._set_progress, f, t),
                     cancel_event=self.cancel_event,
+                    log_dir=self.log_dir,
+                    log_file=self.log_file,
+                    save_log=self.save_log,
                 )
                 GLib.idle_add(self._on_run_success, res)
             except Exception as exc:
@@ -524,26 +569,41 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
 
     def _on_run_success(self, res):
         self._set_running(False)
-        self.status_label.get_style_context().add_class("status-ok")
+        log_file = res.get("log_file")
         if res.get("imported_series"):
-            names = ", ".join(
+            imported = res["imported_series"]
+            full_names = ", ".join(
                 "Series #{0} ({1}, {2} imgs)".format(s["series_number"], s["series_description"], s["image_count"])
-                for s in res["imported_series"]
+                for s in imported
             )
-            self.status_label.set_text("Imported into GE DB: " + names)
+            for s in imported:
+                self._append_log(
+                    "Imported Series #{0}: {1} ({2} imgs)".format(
+                        s["series_number"], s["series_description"], s["image_count"]
+                    )
+                )
+            if len(imported) == 1:
+                summary = "Imported into GE DB: " + full_names
+            else:
+                nums = ", ".join("#{0}".format(s["series_number"]) for s in imported)
+                summary = "Imported {0} series into GE DB ({1}) - see Execution Log for details".format(
+                    len(imported), nums
+                )
+            self._set_status(summary, style_class="status-ok", tooltip="Imported into GE DB: " + full_names)
             self._on_exam_changed(self.exam_combo)
         elif res.get("probe_json_path"):
-            self.status_label.set_text("Probe written to: " + res["probe_json_path"])
+            self._set_status("Probe written to: " + res["probe_json_path"], style_class="status-ok")
         else:
-            self.status_label.set_text("Completed successfully.")
+            self._set_status("Completed successfully.", style_class="status-ok")
+        if log_file:
+            self._append_log("Processing log saved to: " + log_file)
         return False
 
     def _on_run_error(self, msg, tb):
         self._set_running(False)
         self._append_log("ERROR: " + msg)
         self._append_log(tb)
-        self.status_label.get_style_context().add_class("status-err")
-        self.status_label.set_text("Failed: " + msg)
+        self._set_status("Failed: " + msg, style_class="status-err", tooltip=msg)
         self.progress_bar.set_text("Failed")
         return False
 
@@ -553,11 +613,14 @@ class NeurodeskGEDataAppWindow(Gtk.Window):
         return False
 
 
-def launch_gui(initial_app_id=None, selection_file=None, bundles_dir=None):
+def launch_gui(initial_app_id=None, selection_file=None, bundles_dir=None, log_dir=None, log_file=None, save_log=True):
     win = NeurodeskGEDataAppWindow(
         initial_app_id=initial_app_id,
         selection_file=selection_file,
         bundles_dir=bundles_dir,
+        log_dir=log_dir,
+        log_file=log_file,
+        save_log=save_log,
     )
     win.show_all()
     Gtk.main()

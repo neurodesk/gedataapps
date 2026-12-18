@@ -31,15 +31,22 @@ INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
 LAUNCHER="${INSTALL_DIR}/run_ge_dataapp"
 
 echo "Installing Neurodesk GE Data Apps suite from ${SRC_DIR} to ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin"
+mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/logs"
 rm -rf "${INSTALL_DIR}/ge_dataapps" "${INSTALL_DIR}/apps"
 cp -r "${SRC_DIR}/ge_dataapps" "${INSTALL_DIR}/"
 cp -r "${SRC_DIR}/apps" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/run_ge_dataapp" "${LAUNCHER}"
 cp "${SRC_DIR}/run_qsmxt_dataapp" "${INSTALL_DIR}/run_qsmxt_dataapp"
+if [ -f "${SRC_DIR}/scripts/uninstall_on_ge_vm.sh" ]; then
+  cp "${SRC_DIR}/scripts/uninstall_on_ge_vm.sh" "${INSTALL_DIR}/uninstall.sh"
+fi
 
 # Normalize CRLF -> LF in case files came from Windows shared folder
 sed -i 's/\r$//' "${LAUNCHER}" "${INSTALL_DIR}/run_qsmxt_dataapp"
+if [ -f "${INSTALL_DIR}/uninstall.sh" ]; then
+  sed -i 's/\r$//' "${INSTALL_DIR}/uninstall.sh"
+  chmod 755 "${INSTALL_DIR}/uninstall.sh"
+fi
 find "${INSTALL_DIR}/ge_dataapps" -name '*.py' -exec sed -i 's/\r$//' {} +
 find "${INSTALL_DIR}/apps" -name '*.toml' -exec sed -i 's/\r$//' {} +
 
@@ -59,17 +66,31 @@ for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
 PY
 
 chmod 755 "${LAUNCHER}" "${INSTALL_DIR}/run_qsmxt_dataapp"
+touch "${INSTALL_DIR}/.neurodesk_install"
+chmod 644 "${INSTALL_DIR}/.neurodesk_install"
 SDC_OWNER="sdc"
 if getent group informix >/dev/null 2>&1; then
   SDC_OWNER="sdc:informix"
 fi
-chown -R "${SDC_OWNER}" "${INSTALL_DIR}"
+# Keep installation root, runtime code, and uninstall.sh root-owned (read/exec by sdc)
+# while granting sdc write access only to bundles/ and logs/.
+# Explicitly set go+rX on shared code/manifests/wrappers so restrictive root umasks (027/077)
+# do not block sdc, without altering 0600 permissions on existing files inside logs/.
+chmod 755 "${INSTALL_DIR}"
+chmod -R u+rwX,go+rX,go-w "${INSTALL_DIR}/ge_dataapps" "${INSTALL_DIR}/apps" "${INSTALL_DIR}/bin"
+if [ "$(id -u)" -eq 0 ]; then
+  chown -R root:root "${INSTALL_DIR}"
+  chown -R "${SDC_OWNER}" "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/logs"
+  chmod 750 "${INSTALL_DIR}/logs"
+fi
 
 # Keep legacy /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp pointing at the unified launcher
 mkdir -p /opt/gehc/mr_qsmxt_dataapp
 cp "${INSTALL_DIR}/run_qsmxt_dataapp" /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-chmod 755 /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-chown -R "${SDC_OWNER}" /opt/gehc/mr_qsmxt_dataapp
+chmod 755 /opt/gehc/mr_qsmxt_dataapp /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
+if [ "$(id -u)" -eq 0 ]; then
+  chown -R root:root /opt/gehc/mr_qsmxt_dataapp
+fi
 
 # Optionally download & SHA-256 verify Linux x64 bundles for selected apps
 if [ -n "${BUNDLES_TO_INSTALL}" ]; then
@@ -144,3 +165,5 @@ for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
 PY
 
 echo "Done! Neurodesk GE Data Apps suite installed at ${INSTALL_DIR}."
+echo "Processing logs: ${INSTALL_DIR}/logs"
+echo "To uninstall:    sudo ${INSTALL_DIR}/uninstall.sh [--app <id>] [--keep-logs]"

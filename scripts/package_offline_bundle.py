@@ -9,6 +9,7 @@ Produces:
 
 Each tarball is 100% self-contained for GE SIGNAWorks workstations and includes:
   - install.sh (offline merge installer + GE Nuevo Browser registration + offline self-check)
+  - uninstall.sh (removes one app or the full suite + unregisters from GE Nuevo Browser)
   - ge_dataapps/ (zero-pip Python 3.6+ runtime framework)
   - apps/<app>/ (declarative manifest + sidecars)
   - bundles/<app>/ (SHA-256-verified Linux x64 binaries, ONNX/WASM weights, and dcm2niix)
@@ -112,13 +113,18 @@ done
 LAUNCHER="${{INSTALL_DIR}}/run_ge_dataapp"
 echo "Installing offline Neurodesk GE Data App '${{APP_ID}}' (${{GE_APP_NAME}}) into ${{INSTALL_DIR}}..."
 
-mkdir -p "${{INSTALL_DIR}}/apps" "${{INSTALL_DIR}}/bundles" "${{INSTALL_DIR}}/bin"
+mkdir -p "${{INSTALL_DIR}}/apps" "${{INSTALL_DIR}}/bundles" "${{INSTALL_DIR}}/bin" "${{INSTALL_DIR}}/logs"
 
 # Update shared runtime framework & launcher (non-destructive to other installed apps)
 rm -rf "${{INSTALL_DIR}}/ge_dataapps"
 cp -a "${{SCRIPT_DIR}}/ge_dataapps" "${{INSTALL_DIR}}/"
 cp -a "${{SCRIPT_DIR}}/run_ge_dataapp" "${{LAUNCHER}}"
 chmod 755 "${{LAUNCHER}}"
+
+if [ -f "${{SCRIPT_DIR}}/uninstall.sh" ]; then
+  cp -a "${{SCRIPT_DIR}}/uninstall.sh" "${{INSTALL_DIR}}/uninstall.sh"
+  chmod 755 "${{INSTALL_DIR}}/uninstall.sh"
+fi
 
 if [ -f "${{SCRIPT_DIR}}/run_qsmxt_dataapp" ]; then
   cp -a "${{SCRIPT_DIR}}/run_qsmxt_dataapp" "${{INSTALL_DIR}}/run_qsmxt_dataapp"
@@ -140,16 +146,27 @@ exec "${{INSTALL_DIR}}/run_ge_dataapp" --app ${{APP_ID}} "\\$@"
 EOF
 chmod 755 "${{WRAPPER_PATH}}"
 
-# Set GE ownership if running as root on a GE workstation where sdc:informix exists
+# Mark directory as a Neurodesk GE Data Apps installation (verified by uninstall.sh)
+touch "${{INSTALL_DIR}}/.neurodesk_install"
+chmod 644 "${{INSTALL_DIR}}/.neurodesk_install"
+
+# Keep installation root, code, and uninstall.sh root-owned (read/exec by sdc) so sdc cannot
+# modify scripts invoked via sudo; grant sdc write access only to bundles/ and logs/.
+# Explicitly set go+rX on shared code/manifests/wrappers so restrictive root umasks (027/077)
+# do not block sdc, without altering 0600 permissions on existing files inside logs/.
+chmod 755 "${{INSTALL_DIR}}"
+chmod -R u+rwX,go+rX,go-w "${{INSTALL_DIR}}/ge_dataapps" "${{INSTALL_DIR}}/apps" "${{INSTALL_DIR}}/bin"
 if [ "$(id -u)" -eq 0 ] && id -u sdc >/dev/null 2>&1; then
   GRP="informix"
   getent group informix >/dev/null 2>&1 || GRP="$(id -gn sdc)"
-  chown -R "sdc:${{GRP}}" "${{INSTALL_DIR}}"
+  chown -R root:root "${{INSTALL_DIR}}"
+  chown -R "sdc:${{GRP}}" "${{INSTALL_DIR}}/bundles" "${{INSTALL_DIR}}/logs"
+  chmod 750 "${{INSTALL_DIR}}/logs"
   if [ "${{APP_ID}}" = "qsmxt" ] && [ -f "${{INSTALL_DIR}}/run_qsmxt_dataapp" ]; then
     mkdir -p /opt/gehc/mr_qsmxt_dataapp
     cp -a "${{INSTALL_DIR}}/run_qsmxt_dataapp" /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-    chmod 755 /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
-    chown -R "sdc:${{GRP}}" /opt/gehc/mr_qsmxt_dataapp
+    chmod 755 /opt/gehc/mr_qsmxt_dataapp /opt/gehc/mr_qsmxt_dataapp/run_qsmxt_dataapp
+    chown -R root:root /opt/gehc/mr_qsmxt_dataapp
   fi
 fi
 
@@ -197,6 +214,12 @@ else
 fi
 
 echo "Done! Offline app '${{APP_ID}}' installed at ${{INSTALL_DIR}}."
+echo "Processing logs: ${{INSTALL_DIR}}/logs"
+if [ "${{INSTALL_DIR}}" = "/opt/gehc/mr_neurodesk_dataapps" ]; then
+  echo "To uninstall:    sudo ${{INSTALL_DIR}}/uninstall.sh [--app ${{APP_ID}}] [--keep-logs]"
+else
+  echo "To uninstall:    sudo ${{INSTALL_DIR}}/uninstall.sh --install-dir \"${{INSTALL_DIR}}\" [--app ${{APP_ID}}] [--keep-logs]"
+fi
 """.format(
         app_id=app_id,
         ge_name=ge_name.replace('"', '\\"'),
@@ -243,7 +266,7 @@ def _verify_offline_tarball(tar_path, sha_path, app_id, expected_tag):
         if not os.path.isdir(root_dir):
             raise RuntimeError("Expected top-level directory {0} inside tarball".format(top_name))
 
-        for req in ("install.sh", "run_ge_dataapp", "BUNDLE-MANIFEST.json", os.path.join("apps", app_id, "app.toml")):
+        for req in ("install.sh", "uninstall.sh", "run_ge_dataapp", "BUNDLE-MANIFEST.json", os.path.join("apps", app_id, "app.toml")):
             p = os.path.join(root_dir, req)
             if not os.path.isfile(p):
                 raise RuntimeError("Missing required file in bundle: " + req)
@@ -316,6 +339,26 @@ def _verify_offline_tarball(tar_path, sha_path, app_id, expected_tag):
         print(out2.strip(), flush=True)
         if proc2.returncode != 0:
             raise RuntimeError("Offline install.sh smoke test failed for '{0}' (rc={1})".format(app_id, proc2.returncode))
+        if not os.path.isdir(os.path.join(install_target, "logs")):
+            raise RuntimeError("install.sh did not create logs directory in " + install_target)
+        installed_uninstall = os.path.join(install_target, "uninstall.sh")
+        if not os.path.isfile(installed_uninstall):
+            raise RuntimeError("install.sh did not install uninstall.sh into " + install_target)
+
+        print("[verify] Smoke-testing offline uninstall.sh -> {0}...".format(install_target), flush=True)
+        proc3 = subprocess.Popen(
+            ["/bin/bash", installed_uninstall, "--install-dir", install_target, "--skip-ge-unregister"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=install_env,
+            universal_newlines=True,
+        )
+        out3, _ = proc3.communicate(timeout=60)
+        print(out3.strip(), flush=True)
+        if proc3.returncode != 0:
+            raise RuntimeError("Offline uninstall.sh smoke test failed for '{0}' (rc={1})".format(app_id, proc3.returncode))
+        if os.path.exists(install_target):
+            raise RuntimeError("uninstall.sh did not remove install target directory: " + install_target)
 
         print("[verify] PASSED offline verification for '{0}'!".format(app_id), flush=True)
     finally:
@@ -368,9 +411,14 @@ def package_app(app_id, tag, out_dir, verify=True, cache_dir=None):
                 self_contained=True,
             )
 
-        # 4. Write offline install.sh
+        # 4. Write offline install.sh & uninstall.sh
         install_sh = _render_offline_installer(app_id, m["ge"]["app_name"], m["ge"]["description"])
         _write_lf(os.path.join(stage_root, "install.sh"), install_sh, executable=True)
+        _copy_lf_file(
+            os.path.join(REPO_ROOT, "scripts", "uninstall_on_ge_vm.sh"),
+            os.path.join(stage_root, "uninstall.sh"),
+            executable=True,
+        )
 
         # 5. Record verified asset SHAs & build metadata
         staged_assets = []
