@@ -60,8 +60,9 @@ jobs:
 
       - name: Verify Python 3.6 + glibc 2.38 baseline compatibility (GE MR31.0 / SLES 15 SP6)
         run: |
-          docker run --rm -v "$PWD:/work:ro" opensuse/leap:15.6 bash -euo pipefail -c '
-            ldd --version | head -n 2
+          docker run --rm -v "$PWD:/work:ro" opensuse/leap:15.6 bash -eu -c '
+            ldd --version
+            command -v python3 >/dev/null 2>&1 || zypper -n install --no-recommends python3-base
             python3 --version
             cp -r /work /tmp/gedataapps
             cd /tmp/gedataapps
