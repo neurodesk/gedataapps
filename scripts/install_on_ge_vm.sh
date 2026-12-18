@@ -31,10 +31,17 @@ INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
 LAUNCHER="${INSTALL_DIR}/run_ge_dataapp"
 
 echo "Installing Neurodesk GE Data Apps suite from ${SRC_DIR} to ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/logs"
+mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/logs" "${INSTALL_DIR}/apps" "${INSTALL_DIR}/host_tools"
 rm -rf "${INSTALL_DIR}/ge_dataapps" "${INSTALL_DIR}/apps"
 cp -r "${SRC_DIR}/ge_dataapps" "${INSTALL_DIR}/"
-cp -r "${SRC_DIR}/apps" "${INSTALL_DIR}/"
+if [ -d "${SRC_DIR}/apps" ]; then
+  cp -r "${SRC_DIR}/apps" "${INSTALL_DIR}/"
+else
+  mkdir -p "${INSTALL_DIR}/apps"
+fi
+if [ -d "${SRC_DIR}/host_tools" ]; then
+  cp -r "${SRC_DIR}/host_tools/." "${INSTALL_DIR}/host_tools/"
+fi
 cp "${SRC_DIR}/run_ge_dataapp" "${LAUNCHER}"
 cp "${SRC_DIR}/run_qsmxt_dataapp" "${INSTALL_DIR}/run_qsmxt_dataapp"
 if [ -f "${SRC_DIR}/scripts/uninstall_on_ge_vm.sh" ]; then
@@ -56,7 +63,7 @@ import os, stat, sys
 sys.path.insert(0, "${INSTALL_DIR}")
 from ge_dataapps import manifest as mmod
 bin_dir = "${INSTALL_DIR}/bin"
-for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
+for m in mmod.load_all_manifests("${INSTALL_DIR}/apps", bundles_dir="${INSTALL_DIR}/bundles"):
     aid = m["id"]
     wrapper = os.path.join(bin_dir, "run_" + aid.replace("-", "_"))
     with open(wrapper, "w", newline="\n") as fh:
@@ -135,7 +142,7 @@ sys.path.insert(0, "${INSTALL_DIR}")
 from ge_dataapps import manifest as mmod
 
 register_all = bool(${REGISTER_ALL})
-for m in mmod.load_all_manifests("${INSTALL_DIR}/apps"):
+for m in mmod.load_all_manifests("${INSTALL_DIR}/apps", bundles_dir="${INSTALL_DIR}/bundles"):
     aid = m["id"]
     if aid == "qsmxt":
         continue

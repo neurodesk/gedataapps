@@ -7,7 +7,7 @@ import json
 import os
 import sys
 
-from . import __version__, ge_db, manifest as manifest_mod
+from . import __version__, ge_db, manifest as manifest_mod, scanner_descriptor
 
 
 def _parse_kv_list(items):
@@ -106,6 +106,13 @@ def main(argv=None):
     parser.add_argument("--list-apps", action="store_true", help="List all declared Neurodesk GE Data Apps and exit.")
     parser.add_argument("--list-db", action="store_true", help="List exams and series in GE dbexpress and exit.")
     parser.add_argument("--install-bundle", default=None, help="Download & SHA-256 verify Linux x64 bundle for an app ID (or 'all').")
+    parser.add_argument("--install-archive", default=None, help="Verify and install an untouched neurodesk/webapps linux-x64 CLI archive (.tar.gz).")
+    parser.add_argument("--catalog", default=None, help="Path to signed scanner-catalog.json (for --install-archive).")
+    parser.add_argument("--catalog-sig", default=None, help="Path to Ed25519 scanner-catalog.json.sig (for --install-archive).")
+    parser.add_argument("--pubkey", default=None, help="Path to Ed25519 public key PEM (for --install-archive).")
+    parser.add_argument("--allow-unverified", action="store_true", help="Developer only: allow --install-archive without a signed catalog.")
+    parser.add_argument("--register", action="store_true", help="Register installed app dynamically in GE Nuevo Browser.")
+    parser.add_argument("--site-config", default=None, help="Path to site-config.json (series naming hints and timing overrides).")
     parser.add_argument("--force-install", action="store_true", help="Re-download bundle assets even if already present.")
     parser.add_argument("--self-check", default=None, help="Run self-check for an app ID (or 'all').")
     parser.add_argument("--cli", action="store_true", help="Run headless from command line instead of launching GTK3 GUI.")
@@ -139,9 +146,31 @@ def main(argv=None):
         elif os.path.isfile(first):
             args.selection_file = first
 
+    if args.install_archive:
+        pubkey_pem = None
+        if args.pubkey:
+            with open(args.pubkey, "r", encoding="utf-8") as fh:
+                pubkey_pem = fh.read()
+        bundles_dir = args.bundles_dir or manifest_mod.BUNDLES_DIR
+        install_root = os.path.dirname(os.path.abspath(bundles_dir))
+        res = scanner_descriptor.install_webapps_archive(
+            archive_path=args.install_archive,
+            bundles_dir=bundles_dir,
+            catalog_path=args.catalog,
+            sig_path=args.catalog_sig,
+            pubkey_pem=pubkey_pem,
+            allow_unverified=args.allow_unverified,
+            bin_dir=os.path.join(install_root, "bin"),
+            launcher_path=os.path.join(install_root, "run_ge_dataapp"),
+            register_ge=args.register,
+            log_cb=lambda m: print(m, flush=True),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
     if args.list_apps:
         rows = []
-        for m in manifest_mod.load_all_manifests():
+        for m in manifest_mod.load_all_manifests(bundles_dir=args.bundles_dir, site_config_path=args.site_config):
             ready = True
             if "webapp" in m:
                 ready = manifest_mod.find_asset_path(m, m["webapp"]["cli_asset_id"], bundles_dir=args.bundles_dir) is not None
@@ -168,7 +197,7 @@ def main(argv=None):
         return 0
 
     if args.self_check:
-        targets = manifest_mod.list_app_ids() if args.self_check == "all" else [a.strip() for a in args.self_check.split(",")]
+        targets = manifest_mod.list_app_ids(bundles_dir=args.bundles_dir) if args.self_check == "all" else [a.strip() for a in args.self_check.split(",")]
         results = [manifest_mod.run_self_check(aid, bundles_dir=args.bundles_dir) for aid in targets]
         print(json.dumps(results, indent=2))
         return 0 if all(r["ok"] for r in results) else 1
@@ -201,8 +230,8 @@ def main(argv=None):
         )
         return 0
 
-    app_id = args.app or "qsmxt"
-    m = manifest_mod.load_manifest(app_id)
+    app_id = args.app or "probe"
+    m = manifest_mod.load_manifest(app_id, bundles_dir=args.bundles_dir, site_config_path=args.site_config)
     opt_overrides = _parse_kv_list(args.opt)
     if args.pipeline is not None:
         opt_overrides["pipeline"] = args.pipeline

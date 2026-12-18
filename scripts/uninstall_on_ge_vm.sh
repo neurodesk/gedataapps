@@ -118,6 +118,13 @@ is_neurodesk_install_dir() {
       return 0
     fi
   fi
+  if [ -d "${dir}/bundles" ]; then
+    local found_desc
+    found_desc="$(find "${dir}/bundles" -mindepth 2 -maxdepth 3 -name 'scanner.json' 2>/dev/null | head -n 1)"
+    if [ -n "${found_desc}" ]; then
+      return 0
+    fi
+  fi
   return 1
 }
 
@@ -167,9 +174,9 @@ if [ "${APP_FLAG_GIVEN}" -ne 0 ]; then
         echo "Error: invalid app ID '${aid}' (expected lowercase letters, digits, and hyphens only)." >&2
         exit 1
       fi
-      if [ -d "${INSTALL_DIR}/apps" ]; then
-        if [ ! -d "${INSTALL_DIR}/apps/${aid}" ]; then
-          echo "Error: app '${aid}' is not installed in ${INSTALL_DIR}/apps." >&2
+      if [ -d "${INSTALL_DIR}/apps" ] || [ -d "${INSTALL_DIR}/bundles" ]; then
+        if [ ! -d "${INSTALL_DIR}/apps/${aid}" ] && [ ! -d "${INSTALL_DIR}/bundles/${aid}" ]; then
+          echo "Error: app '${aid}' is not installed in ${INSTALL_DIR}/apps or ${INSTALL_DIR}/bundles." >&2
           exit 1
         fi
       else
@@ -203,11 +210,14 @@ fi
 WILL_REMOVE_INSTALL_DIR=0
 if [ "${APP_FLAG_GIVEN}" -eq 0 ]; then
   WILL_REMOVE_INSTALL_DIR=1
-elif [ -d "${INSTALL_DIR}/apps" ]; then
+elif [ -d "${INSTALL_DIR}/apps" ] || [ -d "${INSTALL_DIR}/bundles" ]; then
   REMAINING=0
-  for toml in "${INSTALL_DIR}"/apps/*/app.toml; do
-    [ -f "${toml}" ] || continue
-    cand="$(basename "$(dirname "${toml}")")"
+  for marker in "${INSTALL_DIR}"/apps/*/app.toml "${INSTALL_DIR}"/bundles/*/scanner.json "${INSTALL_DIR}"/bundles/*/*/scanner.json; do
+    [ -f "${marker}" ] || continue
+    cand="$(basename "$(dirname "${marker}")")"
+    if [ "$(basename "$(dirname "$(dirname "${marker}")")")" != "apps" ] && [ "$(basename "$(dirname "$(dirname "${marker}")")")" != "bundles" ]; then
+      cand="$(basename "$(dirname "$(dirname "${marker}")")")"
+    fi
     matched=0
     for target in "${PARSED_APPS[@]+"${PARSED_APPS[@]}"}"; do
       if [ "${cand}" = "${target}" ]; then
@@ -281,6 +291,17 @@ read_ge_app_name() {
   if [ -f "${toml}" ]; then
     name="$(sed -n 's/^[[:space:]]*app_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${toml}" | head -n 1)"
   fi
+  if [ -z "${name}" ] && [ -d "${INSTALL_DIR}/bundles/${aid}" ] && command -v python3 >/dev/null 2>&1; then
+    local desc=""
+    if [ -f "${INSTALL_DIR}/bundles/${aid}/scanner.json" ]; then
+      desc="${INSTALL_DIR}/bundles/${aid}/scanner.json"
+    else
+      desc="$(find "${INSTALL_DIR}/bundles/${aid}" -maxdepth 2 -name 'scanner.json' 2>/dev/null | head -n 1)"
+    fi
+    if [ -n "${desc}" ]; then
+      name="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); print(d.get("displayName") or d.get("id") or "")' "${desc}" 2>/dev/null || true)"
+    fi
+  fi
   if [ -z "${name}" ]; then
     name="$(fallback_ge_app_name "${aid}")"
   fi
@@ -349,10 +370,21 @@ if [ "${APP_FLAG_GIVEN}" -ne 0 ]; then
   fi
 else
   echo "Uninstalling all Neurodesk GE Data Apps from ${INSTALL_DIR}..."
-  if [ -d "${INSTALL_DIR}/apps" ]; then
+  if [ -d "${INSTALL_DIR}/apps" ] || [ -d "${INSTALL_DIR}/bundles" ]; then
     for toml in "${INSTALL_DIR}"/apps/*/app.toml; do
       [ -f "${toml}" ] || continue
       aid="$(basename "$(dirname "${toml}")")"
+      ge_name="$(read_ge_app_name "${aid}")"
+      if [ -n "${ge_name}" ]; then
+        unregister_ge_app "${ge_name}"
+      fi
+    done
+    for desc in "${INSTALL_DIR}"/bundles/*/scanner.json "${INSTALL_DIR}"/bundles/*/*/scanner.json; do
+      [ -f "${desc}" ] || continue
+      aid="$(basename "$(dirname "${desc}")")"
+      if [ "$(basename "$(dirname "$(dirname "${desc}")")")" != "bundles" ]; then
+        aid="$(basename "$(dirname "$(dirname "${desc}")")")"
+      fi
       ge_name="$(read_ge_app_name "${aid}")"
       if [ -n "${ge_name}" ]; then
         unregister_ge_app "${ge_name}"

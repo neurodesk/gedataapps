@@ -133,7 +133,9 @@ fi
 
 # Install/replace this app's manifest and pre-verified offline bundle
 rm -rf "${{INSTALL_DIR}}/apps/${{APP_ID}}" "${{INSTALL_DIR}}/bundles/${{APP_ID}}"
-cp -a "${{SCRIPT_DIR}}/apps/${{APP_ID}}" "${{INSTALL_DIR}}/apps/"
+if [ -d "${{SCRIPT_DIR}}/apps/${{APP_ID}}" ]; then
+  cp -a "${{SCRIPT_DIR}}/apps/${{APP_ID}}" "${{INSTALL_DIR}}/apps/"
+fi
 if [ -d "${{SCRIPT_DIR}}/bundles/${{APP_ID}}" ]; then
   cp -a "${{SCRIPT_DIR}}/bundles/${{APP_ID}}" "${{INSTALL_DIR}}/bundles/"
 fi
@@ -266,7 +268,10 @@ def _verify_offline_tarball(tar_path, sha_path, app_id, expected_tag):
         if not os.path.isdir(root_dir):
             raise RuntimeError("Expected top-level directory {0} inside tarball".format(top_name))
 
-        for req in ("install.sh", "uninstall.sh", "run_ge_dataapp", "BUNDLE-MANIFEST.json", os.path.join("apps", app_id, "app.toml")):
+        req_files = ["install.sh", "uninstall.sh", "run_ge_dataapp", "BUNDLE-MANIFEST.json"]
+        if app_id != "probe":
+            req_files.append(os.path.join("apps", app_id, "app.toml"))
+        for req in req_files:
             p = os.path.join(root_dir, req)
             if not os.path.isfile(p):
                 raise RuntimeError("Missing required file in bundle: " + req)
@@ -388,14 +393,16 @@ def package_app(app_id, tag, out_dir, verify=True, cache_dir=None):
                 executable=True,
             )
 
-        # 2. App manifest + sidecars
-        dst_app_dir = os.path.join(stage_root, "apps", app_id)
-        shutil.copytree(os.path.join(REPO_ROOT, "apps", app_id), dst_app_dir)
-        for fn in os.listdir(dst_app_dir):
-            if fn.endswith(".toml") or fn.endswith(".json") or fn.endswith(".LICENSE"):
-                p = os.path.join(dst_app_dir, fn)
-                if os.path.isfile(p):
-                    _copy_lf_file(p, p, executable=False)
+        # 2. App manifest + sidecars (skipped for built-in commands like probe)
+        src_app_dir = os.path.join(REPO_ROOT, "apps", app_id)
+        if os.path.isdir(src_app_dir):
+            dst_app_dir = os.path.join(stage_root, "apps", app_id)
+            shutil.copytree(src_app_dir, dst_app_dir)
+            for fn in os.listdir(dst_app_dir):
+                if fn.endswith(".toml") or fn.endswith(".json") or fn.endswith(".LICENSE"):
+                    p = os.path.join(dst_app_dir, fn)
+                    if os.path.isfile(p):
+                        _copy_lf_file(p, p, executable=False)
 
         # 3. Stage all declared assets self-contained into bundles/<app_id>/
         bundles_root = os.path.join(stage_root, "bundles")
@@ -479,18 +486,224 @@ def package_app(app_id, tag, out_dir, verify=True, cache_dir=None):
         shutil.rmtree(stage_parent, ignore_errors=True)
 
 
+def _render_adapter_installer():
+    return """#!/bin/bash
+# Self-contained offline installer for the app-agnostic Neurodesk GE SIGNAWorks Adapter.
+# Installs the host adapter, built-in Neurodesk Probe, and host dcm2niix once.
+# Afterwards, drop in untouched neurodesk/webapps linux-x64 CLI archives via:
+#   /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --install-archive <app.tar.gz> --catalog <scanner-catalog.json> --register
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
+SKIP_GE_REGISTER=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir)
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --skip-ge-register)
+      SKIP_GE_REGISTER=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+LAUNCHER="${INSTALL_DIR}/run_ge_dataapp"
+echo "Installing Neurodesk GE SIGNAWorks Adapter into ${INSTALL_DIR}..."
+mkdir -p "${INSTALL_DIR}/apps" "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/logs" "${INSTALL_DIR}/host_tools" "${INSTALL_DIR}/scripts"
+
+rm -rf "${INSTALL_DIR}/ge_dataapps"
+cp -a "${SCRIPT_DIR}/ge_dataapps" "${INSTALL_DIR}/"
+cp -a "${SCRIPT_DIR}/run_ge_dataapp" "${LAUNCHER}"
+chmod 755 "${LAUNCHER}"
+
+if [ -f "${SCRIPT_DIR}/uninstall.sh" ]; then
+  cp -a "${SCRIPT_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
+  chmod 755 "${INSTALL_DIR}/uninstall.sh"
+fi
+if [ -f "${SCRIPT_DIR}/scripts/pack_site_kit.py" ]; then
+  cp -a "${SCRIPT_DIR}/scripts/pack_site_kit.py" "${INSTALL_DIR}/scripts/pack_site_kit.py"
+  chmod 755 "${INSTALL_DIR}/scripts/pack_site_kit.py"
+fi
+if [ -d "${SCRIPT_DIR}/host_tools" ]; then
+  cp -a "${SCRIPT_DIR}/host_tools/." "${INSTALL_DIR}/host_tools/"
+  chmod -R u+rwX,go+rX,go-w "${INSTALL_DIR}/host_tools"
+fi
+
+cat > "${INSTALL_DIR}/bin/run_probe" << EOF
+#!/bin/bash
+exec "${INSTALL_DIR}/run_ge_dataapp" --app probe "\\$@"
+EOF
+chmod 755 "${INSTALL_DIR}/bin/run_probe"
+
+touch "${INSTALL_DIR}/.neurodesk_install"
+chmod 644 "${INSTALL_DIR}/.neurodesk_install"
+chmod 755 "${INSTALL_DIR}"
+chmod -R u+rwX,go+rX,go-w "${INSTALL_DIR}/ge_dataapps" "${INSTALL_DIR}/apps" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/scripts"
+if [ "$(id -u)" -eq 0 ] && id -u sdc >/dev/null 2>&1; then
+  GRP="informix"
+  getent group informix >/dev/null 2>&1 || GRP="$(id -gn sdc)"
+  chown -R root:root "${INSTALL_DIR}"
+  chown -R "sdc:${GRP}" "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/logs"
+  chmod 750 "${INSTALL_DIR}/logs"
+fi
+
+ADD_APP="/export/home/sdc/nuevo/scripts/install/addApp2System"
+if [ "${SKIP_GE_REGISTER}" -eq 0 ] && [ -x "${ADD_APP}" ]; then
+  register_ge_app() {
+    local name="$1"
+    local exe="$2"
+    local desc="$3"
+    sudo -u sdc env \\
+      HOME=/export/home/sdc \\
+      NUEVO_HOME=/export/home/sdc/nuevo \\
+      "${ADD_APP}" \\
+        --description="${desc}" \\
+        --instances=ONE_INST_ONLY \\
+        --mode=FLOAT \\
+        --selection=SELECTED \\
+        --verify \\
+        "${name}" \\
+        "${exe}"
+  }
+  register_ge_app "Neurodesk Apps" "${LAUNCHER}" "Neurodesk MRI Processing Suite"
+  register_ge_app "Neurodesk Probe" "${INSTALL_DIR}/bin/run_probe" "Inspect GE DICOM headers, geometry, and private tags"
+fi
+
+echo "Running offline self-check for built-in probe..."
+if [ "$(id -u)" -eq 0 ] && id -u sdc >/dev/null 2>&1; then
+  sudo -u sdc "${LAUNCHER}" --self-check probe
+else
+  "${LAUNCHER}" --self-check probe
+fi
+echo "Done! Neurodesk GE SIGNAWorks Adapter installed at ${INSTALL_DIR}."
+"""
+
+
+def package_adapter(tag, out_dir, verify=True, include_dcm2niix=True):
+    """Build and verify the app-agnostic GE SIGNAWorks adapter tarball."""
+    from ge_dataapps import host_tools
+
+    os.makedirs(out_dir, exist_ok=True)
+    commit_sha = _git_commit_sha()
+    top_name = "neurodesk-gedataapps-adapter-{0}-linux-x64".format(tag)
+    stage_parent = tempfile.mkdtemp(prefix="stage_gedataapps_adapter_")
+    stage_root = os.path.join(stage_parent, top_name)
+    os.makedirs(stage_root, exist_ok=True)
+    try:
+        print("=== Packaging app-agnostic GE SIGNAWorks adapter ({0}) ===".format(tag), flush=True)
+        _copy_ge_dataapps(os.path.join(stage_root, "ge_dataapps"))
+        _copy_lf_file(os.path.join(REPO_ROOT, "run_ge_dataapp"), os.path.join(stage_root, "run_ge_dataapp"), executable=True)
+        os.makedirs(os.path.join(stage_root, "scripts"), exist_ok=True)
+        _copy_lf_file(
+            os.path.join(REPO_ROOT, "scripts", "pack_site_kit.py"),
+            os.path.join(stage_root, "scripts", "pack_site_kit.py"),
+            executable=True,
+        )
+        _write_lf(os.path.join(stage_root, "install.sh"), _render_adapter_installer(), executable=True)
+        _copy_lf_file(
+            os.path.join(REPO_ROOT, "scripts", "uninstall_on_ge_vm.sh"),
+            os.path.join(stage_root, "uninstall.sh"),
+            executable=True,
+        )
+        os.makedirs(os.path.join(stage_root, "bundles"), exist_ok=True)
+        os.makedirs(os.path.join(stage_root, "apps"), exist_ok=True)
+
+        host_tools_dir = os.path.join(stage_root, "host_tools")
+        os.makedirs(host_tools_dir, exist_ok=True)
+        dcm_info = None
+        if include_dcm2niix:
+            dcm_path = host_tools.install_dcm2niix(host_tools_dir=host_tools_dir)
+            dcm_info = {
+                "version": host_tools.DCM2NIIX_VERSION,
+                "relative_path": "host_tools/dcm2niix",
+                "sha256": _sha256_file(dcm_path),
+                "size_bytes": os.path.getsize(dcm_path),
+            }
+
+        bundle_manifest = {
+            "kind": "ge-signaworks-adapter",
+            "release_tag": tag,
+            "commit_sha": commit_sha,
+            "platform": "linux-x64",
+            "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host_tools": {"dcm2niix": dcm_info} if dcm_info else {},
+            "builtin_apps": ["probe"],
+        }
+        _write_lf(os.path.join(stage_root, "BUNDLE-MANIFEST.json"), json.dumps(bundle_manifest, indent=2) + "\n")
+
+        tar_name = top_name + ".tar.gz"
+        tar_path = os.path.join(out_dir, tar_name)
+        with tarfile.open(tar_path, "w:gz", compresslevel=6) as tf:
+            tf.add(stage_root, arcname=top_name, recursive=True)
+
+        tar_sha = _sha256_file(tar_path)
+        sha_path = tar_path + ".sha256"
+        _write_lf(sha_path, "{0}  {1}\n".format(tar_sha, tar_name))
+
+        meta_out = dict(bundle_manifest)
+        meta_out["archive_name"] = tar_name
+        meta_out["archive_sha256"] = tar_sha
+        meta_out["archive_size_bytes"] = os.path.getsize(tar_path)
+        meta_path = os.path.join(out_dir, "BUNDLE-METADATA-adapter.json")
+        _write_lf(meta_path, json.dumps(meta_out, indent=2) + "\n")
+
+        if verify:
+            verify_tmp = tempfile.mkdtemp(prefix="verify_gedataapps_adapter_")
+            try:
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    tf.extractall(verify_tmp)
+                root_dir = os.path.join(verify_tmp, top_name)
+                install_target = os.path.join(verify_tmp, "installed_target")
+                env = {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": verify_tmp,
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "HTTPS_PROXY": "http://127.0.0.1:1",
+                }
+                subprocess.check_call(
+                    ["/bin/bash", os.path.join(root_dir, "install.sh"), "--install-dir", install_target, "--skip-ge-register"],
+                    env=env,
+                )
+                subprocess.check_call(
+                    ["/bin/bash", os.path.join(install_target, "uninstall.sh"), "--install-dir", install_target, "--skip-ge-unregister"],
+                    env=env,
+                )
+                if os.path.exists(install_target):
+                    raise RuntimeError("Adapter uninstall.sh did not remove " + install_target)
+            finally:
+                shutil.rmtree(verify_tmp, ignore_errors=True)
+        return {"tar_path": tar_path, "sha_path": sha_path, "meta_path": meta_path}
+    finally:
+        shutil.rmtree(stage_parent, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build offline linux-x64 GE Data App release bundle(s).")
-    parser.add_argument("--app", required=True, help="App ID (e.g. n4, qsmxt, probe) or 'all'.")
-    parser.add_argument("--tag", default="dev", help="Release tag (e.g. v0.1.0).")
+    parser.add_argument("--app", default=None, help="App ID (e.g. qsmxt, probe) or 'all'.")
+    parser.add_argument("--adapter", action="store_true", help="Build the app-agnostic GE SIGNAWorks adapter tarball.")
+    parser.add_argument("--no-dcm2niix", action="store_true", help="Skip downloading host dcm2niix when building --adapter.")
+    parser.add_argument("--tag", default="dev", help="Release tag (e.g. v0.2.0).")
     parser.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "dist", "release"), help="Output directory.")
     parser.add_argument("--cache-dir", default=None, help="Optional local bundles cache directory.")
     parser.add_argument("--skip-verify", action="store_true", help="Skip post-package extraction & self-check verification.")
     args = parser.parse_args(argv)
 
-    targets = mmod.list_app_ids() if args.app == "all" else [a.strip() for a in args.app.split(",") if a.strip()]
-    for aid in targets:
-        package_app(aid, tag=args.tag, out_dir=args.out_dir, verify=(not args.skip_verify), cache_dir=args.cache_dir)
+    if not args.adapter and not args.app:
+        parser.error("Specify --adapter or --app <id|all>")
+    if args.adapter:
+        package_adapter(tag=args.tag, out_dir=args.out_dir, verify=(not args.skip_verify), include_dcm2niix=(not args.no_dcm2niix))
+    if args.app:
+        targets = mmod.list_app_ids() if args.app == "all" else [a.strip() for a in args.app.split(",") if a.strip()]
+        for aid in targets:
+            package_app(aid, tag=args.tag, out_dir=args.out_dir, verify=(not args.skip_verify), cache_dir=args.cache_dir)
     return 0
 
 

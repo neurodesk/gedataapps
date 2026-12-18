@@ -517,6 +517,8 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
                 score += 80
             elif rid in ("flair", "dwi", "t2", "t2w") and (rid in desc or rid == srole):
                 score += 80
+            elif not required:
+                return -100  # Never auto-bind optional roles without an explicit hint or contrast match
             if srole == "magnitude":
                 score += 15
             return score

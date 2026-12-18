@@ -207,7 +207,7 @@ class TestGeDb(unittest.TestCase):
             {"image_set_id": 500, "dcm_series_id": "3", "series_description": "Input T1", "role": "t1w"},
             {"image_set_id": 12, "dcm_series_id": "500", "series_description": "Derived 500", "role": "derived"},
         ]
-        m = mmod.load_manifest("n4")
+        m = mmod.load_manifest("probe")
         args = mock.MagicMock()
         args.selection_file = None
         args.exam = "1"
@@ -222,8 +222,8 @@ class TestGeDb(unittest.TestCase):
         with mock.patch.object(ge_db, "list_exams", return_value=exams), \
              mock.patch.object(ge_db, "list_series", return_value=series):
             _, role_map = cli._resolve_exam_and_roles(m, args)
-        self.assertEqual(role_map["mr_volume"]["image_set_id"], 12)
-        self.assertEqual(role_map["mr_volume"]["dcm_series_id"], "500")
+        self.assertEqual(role_map["series"]["image_set_id"], 12)
+        self.assertEqual(role_map["series"]["dcm_series_id"], "500")
 
     def test_launch_gui_detection(self):
         from ge_dataapps import launch

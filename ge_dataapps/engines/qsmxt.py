@@ -14,7 +14,7 @@ import numpy as np
 import pydicom
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
-from .. import ge_db, manifest as manifest_mod, nifti_dicom
+from .. import ge_db, host_tools, manifest as manifest_mod, nifti_dicom
 
 STAGE_PROGRESS = [
     ("Loading NIfTI metadata", 0.18, "Loading NIfTI metadata..."),
@@ -452,10 +452,21 @@ def run(
         or unique_series[0]["series"]
     )
 
-    qsmxt_bin = manifest_mod.find_asset_path(manifest, "qsmxt", bundles_dir=bundles_dir)
-    dcm2niix_bin = manifest_mod.find_asset_path(manifest, "dcm2niix", bundles_dir=bundles_dir)
+    qsmxt_bin = manifest_mod.find_optional_asset_path(manifest, "qsmbly", bundles_dir=bundles_dir)
+    using_qsmbly = bool(qsmxt_bin)
+    if not qsmxt_bin:
+        base = bundles_dir or manifest_mod.BUNDLES_DIR
+        for rel in (os.path.join("qsmbly", "qsmbly"), os.path.join("qsmbly", "upstream", "qsmbly")):
+            cand = os.path.join(base, rel)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                qsmxt_bin = cand
+                using_qsmbly = True
+                break
+    if not qsmxt_bin:
+        qsmxt_bin = manifest_mod.find_optional_asset_path(manifest, "qsmxt", bundles_dir=bundles_dir)
+    dcm2niix_bin = manifest_mod.find_optional_asset_path(manifest, "dcm2niix", bundles_dir=bundles_dir) or host_tools.find_dcm2niix(bundles_dir=bundles_dir)
     if not qsmxt_bin or not dcm2niix_bin:
-        raise FileNotFoundError("QSMxT or dcm2niix binary not found. Run: run_ge_dataapp --install-bundle qsmxt")
+        raise FileNotFoundError("QSMbly/QSMxT or dcm2niix binary not found. Install a qsmbly archive or run: run_ge_dataapp --install-bundle qsmxt")
 
     _prog(0.03, "Reading input DICOM paths from GE database...")
     for entry in unique_series:
@@ -591,14 +602,17 @@ def run(
             qsmxt_bin, "run", bids_dir, out_dir,
             "--export-dicom", "--source-dicom", source_dicom_ref_dir,
             "--dicom-outputs", outputs,
-            "--events", os.path.join(work_dir, "events.jsonl"),
             "--n-procs", str(int(n_procs)),
         ]
-        if pipeline and pipeline != "qsmxt-defaults":
-            cmd.extend(["--pipeline", pipeline])
+        if using_qsmbly:
+            cmd.extend(["--classical-only", "--report", os.path.join(work_dir, "qsmbly-report.json")])
+        else:
+            cmd.extend(["--events", os.path.join(work_dir, "events.jsonl")])
+            if pipeline and pipeline != "qsmxt-defaults":
+                cmd.extend(["--pipeline", pipeline])
         if qsm_alg and qsm_alg != "default":
             cmd.extend(["--qsm-algorithm", qsm_alg])
-        if fft_pad:
+        if fft_pad and not using_qsmbly:
             cmd.append("--fft-padding")
         if export_swi:
             cmd.append("--do-swi")
@@ -606,6 +620,8 @@ def run(
             cmd.append("--do-t2starmap")
         if export_r2star:
             cmd.append("--do-r2starmap")
+
+        import signal
 
         _prog(0.15, "Running QSMxT reconstruction...")
         _log("Running: " + " ".join(cmd))
@@ -617,12 +633,22 @@ def run(
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,
         )
         cur_p = 0.15
         for raw_line in iter(proc.stdout.readline, ""):
             if cancel_event is not None and cancel_event.is_set():
-                proc.terminate()
-                proc.wait(timeout=5)
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
                 raise RuntimeError("Cancelled by user.")
             ln = raw_line.rstrip("\r\n")
             if ln:

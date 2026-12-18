@@ -8,14 +8,16 @@ Powers all 12 neurodesk/webapps Linux x64 CLI apps purely from `apps/<app>/app.t
 """
 
 import glob
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
-from .. import ge_db, manifest as manifest_mod, nifti_dicom
+from .. import ge_db, manifest as manifest_mod, nifti_dicom, scanner_descriptor
 
 
 def _strip_nifti_ext(filename):
@@ -259,11 +261,27 @@ def run(
         os.makedirs(out_dir, exist_ok=True)
         os.makedirs(child_tmp, exist_ok=True)
 
+        descriptor = webapp.get("descriptor")
+        report_path = os.path.join(work_dir, "scanner-report.json")
         out_file = None
-        if webapp["output"]["kind"] == "file":
-            out_file = os.path.join(out_dir, webapp["output"]["filename"])
-
-        cli_args = _expand_args(webapp, role_niftis, primary_nifti, bval_path, out_dir, out_file, resolved_options)
+        if descriptor is not None:
+            if any("{output_file}" in tok for tok in descriptor["invocation"]["args"]):
+                out_file = os.path.join(out_dir, "{0}_output.nii.gz".format(app_id))
+            input_paths = dict(role_niftis)
+            if bval_path and "bval" not in input_paths:
+                input_paths["bval"] = bval_path
+            cli_args = scanner_descriptor.expand_descriptor_argv(
+                descriptor,
+                inputs=input_paths,
+                out_dir=out_dir,
+                out_file=out_file,
+                report_path=report_path,
+                resolved_options=resolved_options,
+            )
+        else:
+            if webapp["output"]["kind"] == "file":
+                out_file = os.path.join(out_dir, webapp["output"]["filename"])
+            cli_args = _expand_args(webapp, role_niftis, primary_nifti, bval_path, out_dir, out_file, resolved_options)
         cmd = [cli_bin] + cli_args
 
         _check_cancel()
@@ -276,6 +294,9 @@ def run(
         env["TMP"] = child_tmp
         env["TMPDIR"] = child_tmp
 
+        timeout_secs = int(webapp.get("timeout_secs", 1800))
+        timed_out = [False]
+
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -285,57 +306,196 @@ def run(
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,
         )
-        for raw_line in iter(proc.stdout.readline, ""):
-            if cancel_event is not None and cancel_event.is_set():
-                proc.terminate()
+
+        # Run CLI in its own process group so cancel and timeout reliably terminate all child processes.
+        import signal
+        try:
+            import queue as _queue
+        except ImportError:
+            import Queue as _queue
+
+        def _kill_proc_group(p):
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                    p.terminate()
+                except Exception:
+                    pass
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+
+        line_q = _queue.Queue()
+
+        def _reader():
+            try:
+                for raw_line in iter(proc.stdout.readline, ""):
+                    line_q.put(raw_line)
+            finally:
+                line_q.put(None)
+
+        reader_thread = threading.Thread(target=_reader)
+        reader_thread.daemon = True
+        reader_thread.start()
+
+        deadline = time.time() + float(timeout_secs)
+        eof = False
+        while not eof:
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_proc_group(proc)
                 raise RuntimeError("Cancelled by user.")
+            if time.time() >= deadline:
+                timed_out[0] = True
+                _kill_proc_group(proc)
+                break
+            try:
+                raw_line = line_q.get(timeout=0.25)
+            except _queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if raw_line is None:
+                eof = True
+                break
             ln = raw_line.rstrip("\r\n")
             if ln:
                 _log("  [{0}] {1}".format(app_id, ln))
-        proc.stdout.close()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
         rc = proc.wait()
+
+        if timed_out[0]:
+            raise RuntimeError("'{0}' CLI timed out after {1}s".format(app_id, timeout_secs))
         if rc != 0:
             raise RuntimeError("'{0}' CLI exited with code {1}".format(app_id, rc))
 
         _check_cancel()
         _prog(0.75, "Converting output NIfTI volume(s) to GE Classic MR DICOM...")
 
+        # Structured --report artifact lookup (eliminates filename heuristics; confines paths to out_dir)
+        report_artifacts = {}
+        real_out_dir = os.path.realpath(out_dir)
+        if descriptor is not None:
+            if not os.path.isfile(report_path):
+                raise RuntimeError("'{0}' CLI did not write expected --report JSON at {1}".format(app_id, report_path))
+            with open(report_path, "r", encoding="utf-8") as fh:
+                rep = json.load(fh)
+            for art in rep.get("artifacts", []):
+                role = art.get("role")
+                apath = art.get("path")
+                if role and apath and role not in report_artifacts:
+                    resolved = os.path.realpath(apath if os.path.isabs(apath) else os.path.join(out_dir, apath))
+                    if not (resolved == real_out_dir or resolved.startswith(real_out_dir + os.sep)):
+                        raise RuntimeError("Artifact path for role '{0}' escapes output directory: {1}".format(role, apath))
+                    report_artifacts[role] = resolved
+
         outputs_spec = manifest.get("outputs", [])
-        volume_jobs = [{
-            "out_spec": outputs_spec[0],
-            "selector": webapp["output"],
-            "image_type": webapp.get("image_type", "DERIVED\\PRIMARY\\OTHER"),
-            "derivation": webapp.get("derivation_description", ""),
-            "require_nonzero": bool(webapp.get("require_nonzero_voxels", True)),
-        }]
-        for idx, extra in enumerate(webapp.get("extra_outputs", [])):
+        volume_jobs = []
+        qc_spec_entry = None
+        if descriptor is not None:
+            for out_spec in outputs_spec:
+                if out_spec.get("encoding") == "qc-report":
+                    qc_spec_entry = out_spec
+                    continue
+                role = out_spec["id"]
+                if role not in report_artifacts:
+                    if out_spec.get("required", True):
+                        raise FileNotFoundError(
+                            "Required artifact role '{0}' missing from --report JSON ({1})".format(
+                                role, sorted(report_artifacts.keys())
+                            )
+                        )
+                    continue
+                volume_jobs.append({
+                    "out_spec": out_spec,
+                    "explicit_path": report_artifacts[role],
+                    "image_type": out_spec.get("image_type", "DERIVED\\PRIMARY\\OTHER"),
+                    "derivation": out_spec.get("derivation_description", ""),
+                    "grid_mode": out_spec.get("grid_mode", "source-slices"),
+                    "grid_check": out_spec.get("grid_check", "exact-input"),
+                    "min_cov": float(out_spec.get("min_in_bounds_percent", 50)),
+                    "require_nonzero": bool(out_spec.get("require_nonzero_voxels", True))
+                    and not bool(out_spec.get("allow_empty_mask", False)),
+                })
+        else:
             volume_jobs.append({
-                "out_spec": outputs_spec[idx + 1],
-                "selector": extra["output"],
-                "image_type": extra.get("image_type", "DERIVED\\PRIMARY\\OTHER"),
-                "derivation": extra.get("derivation_description", ""),
-                "require_nonzero": bool(extra.get("require_nonzero_voxels", True)),
+                "out_spec": outputs_spec[0],
+                "selector": webapp["output"],
+                "image_type": webapp.get("image_type", "DERIVED\\PRIMARY\\OTHER"),
+                "derivation": webapp.get("derivation_description", ""),
+                "grid_mode": webapp.get("grid_mode", "source-slices"),
+                "grid_check": webapp.get("grid_check", "exact-input"),
+                "min_cov": float(webapp.get("min_in_bounds_percent", 50)),
+                "require_nonzero": bool(webapp.get("require_nonzero_voxels", True)),
             })
+            for idx, extra in enumerate(webapp.get("extra_outputs", [])):
+                volume_jobs.append({
+                    "out_spec": outputs_spec[idx + 1],
+                    "selector": extra["output"],
+                    "image_type": extra.get("image_type", "DERIVED\\PRIMARY\\OTHER"),
+                    "derivation": extra.get("derivation_description", ""),
+                    "grid_mode": webapp.get("grid_mode", "source-slices"),
+                    "grid_check": webapp.get("grid_check", "exact-input"),
+                    "min_cov": float(webapp.get("min_in_bounds_percent", 50)),
+                    "require_nonzero": bool(extra.get("require_nonzero_voxels", True)),
+                })
+            if webapp.get("emit_qc_report") and outputs_spec:
+                qc_spec_entry = outputs_spec[-1]
 
         existing_series = ge_db.list_series(exam_info["exam_id"])
-        total_out = len(volume_jobs) + (1 if webapp.get("emit_qc_report") else 0)
+        total_out = len(volume_jobs) + (1 if qc_spec_entry is not None else 0)
         allocated_snums = ge_db.allocate_series_numbers(existing_series, count=total_out)
-        grid_mode = webapp.get("grid_mode", "source-slices")
-        min_cov = float(webapp.get("min_in_bounds_percent", 50))
         base_desc = (primary_series.get("series_description") or "").strip()
 
-        imported_series = []
+        # Stage and validate ALL derived DICOM series completely BEFORE importing any into GE DB.
+        import numpy as _np
+        staged_imports = []
         qc_source = None
+        input_hdr_shape = None
+        input_hdr_affine = None
+        if any(j.get("grid_check") == "exact-input" for j in volume_jobs):
+            in_info = nifti_dicom.read_nifti(primary_nifti)
+            input_hdr_shape = tuple(in_info["data"].shape[:3])
+            input_hdr_affine = _np.asarray(in_info["affine"], dtype=_np.float64)
 
         for idx, job in enumerate(volume_jobs):
             out_spec = job["out_spec"]
-            out_nii = _resolve_output_nifti(primary_nifti, out_dir, job["selector"], resolved_options)
+            if job.get("explicit_path"):
+                out_nii = job["explicit_path"]
+                if not os.path.isfile(out_nii):
+                    raise FileNotFoundError("Artifact path from --report does not exist: {0}".format(out_nii))
+            else:
+                out_nii = _resolve_output_nifti(primary_nifti, out_dir, job["selector"], resolved_options)
             _log("Located output '{0}': {1}".format(out_spec["id"], out_nii))
+
+            if job.get("grid_check") == "exact-input" and input_hdr_shape is not None:
+                out_info = nifti_dicom.read_nifti(out_nii)
+                out_shape = tuple(out_info["data"].shape[:3])
+                out_affine = _np.asarray(out_info["affine"], dtype=_np.float64)
+                if out_shape != input_hdr_shape:
+                    raise RuntimeError(
+                        "Output '{0}' grid shape {1} does not match input shape {2} (grid_check=exact-input)".format(
+                            out_spec["id"], out_shape, input_hdr_shape
+                        )
+                    )
+                if input_hdr_affine is not None and not _np.allclose(out_affine, input_hdr_affine, atol=1e-3):
+                    raise RuntimeError(
+                        "Output '{0}' affine matrix does not match input geometry within 1e-3 mm (grid_check=exact-input)".format(
+                            out_spec["id"]
+                        )
+                    )
 
             deriv_desc = manifest_mod.expand_template(job["derivation"], resolved_options)
             ser_num = allocated_snums[idx]
@@ -351,37 +511,29 @@ def run(
                 series_number=ser_num,
                 series_description=sdesc,
                 encoding=out_spec.get("encoding", "intensity-image"),
-                grid_mode=grid_mode,
+                grid_mode=job["grid_mode"],
                 image_type=job["image_type"],
                 derivation_description=deriv_desc,
                 fixed_slope=out_spec.get("fixed_slope"),
                 ucum_unit=out_spec.get("ucum_unit"),
-                min_in_bounds_percent=min_cov,
+                min_in_bounds_percent=job["min_cov"],
                 require_nonzero_voxels=job["require_nonzero"],
             )
             if out_spec.get("encoding") == "label-map" and qc_source is None:
                 qc_source = (conv["nifti_data"], conv["nifti_zooms"])
 
-            _prog(0.85 + 0.08 * (idx / max(1, len(volume_jobs))), "Importing '{0}' into GE database...".format(sdesc))
-            inst = ge_db.install_dicom_dir(
-                ge_import_dir,
-                log_cb=_log,
-                exam_id=exam_info["exam_id"],
-                expected_series_uid=conv["series_uid"],
-            )
-            imported_series.append({
+            staged_imports.append({
                 "output_id": out_spec["id"],
                 "series_number": ser_num,
                 "series_description": sdesc,
                 "series_uid": conv["series_uid"],
-                "image_count": inst["installed_count"],
+                "ge_import_dir": ge_import_dir,
                 "coverage_percent": round(conv["coverage_percent"], 2),
                 "nonzero_voxels": conv["nonzero_voxels"],
             })
 
-        # Optional derived-pixels-only 512x512 burned-in QC summary report
-        if webapp.get("emit_qc_report") and qc_source is not None:
-            qc_spec = outputs_spec[-1]
+        # Optional derived-pixels-only 512x512 burned-in QC summary report (staged before import)
+        if qc_spec_entry is not None and qc_source is not None:
             qc_ser_num = allocated_snums[len(volume_jobs)]
             qc_dir = os.path.join(work_dir, "ge_import", "series_{0}".format(qc_ser_num))
             qc_res = nifti_dicom.write_burned_in_qc_report(
@@ -390,26 +542,48 @@ def run(
                 reference_dicom_file=primary_dicoms[0],
                 dest_dir=qc_dir,
                 series_number=qc_ser_num,
-                series_description=qc_spec["series_description"],
+                series_description=qc_spec_entry["series_description"],
                 title_text="{0} QC SUMMARY".format(manifest["ge"]["app_name"]),
             )
+            staged_imports.append({
+                "output_id": qc_spec_entry["id"],
+                "series_number": qc_ser_num,
+                "series_description": qc_spec_entry["series_description"],
+                "series_uid": qc_res["series_uid"],
+                "ge_import_dir": qc_dir,
+            })
+
+        # All outputs validated & staged: now import into GE DB
+        imported_series = []
+        for idx, item in enumerate(staged_imports):
+            _prog(0.85 + 0.12 * (idx / max(1, len(staged_imports))), "Importing '{0}' into GE database...".format(item["series_description"]))
             inst = ge_db.install_dicom_dir(
-                qc_dir,
+                item["ge_import_dir"],
                 log_cb=_log,
                 exam_id=exam_info["exam_id"],
-                expected_series_uid=qc_res["series_uid"],
+                expected_series_uid=item["series_uid"],
             )
-            imported_series.append({
-                "output_id": qc_spec["id"],
-                "series_number": qc_ser_num,
-                "series_description": qc_spec["series_description"],
-                "series_uid": qc_res["series_uid"],
+            rec = {
+                "output_id": item["output_id"],
+                "series_number": item["series_number"],
+                "series_description": item["series_description"],
+                "series_uid": item["series_uid"],
                 "image_count": inst["installed_count"],
-            })
+            }
+            if "coverage_percent" in item:
+                rec["coverage_percent"] = item["coverage_percent"]
+                rec["nonzero_voxels"] = item["nonzero_voxels"]
+            imported_series.append(rec)
 
         updated_series = ge_db.list_series(exam_info["exam_id"])
         imported_uids = set(s["series_uid"] for s in imported_series)
         verified = [s for s in updated_series if s.get("series_uid") in imported_uids]
+        if len(verified) < len(imported_series):
+            raise RuntimeError(
+                "GE database verification found only {0} of {1} imported series.".format(
+                    len(verified), len(imported_series)
+                )
+            )
 
         elapsed = time.time() - t0
         _prog(1.0, "Complete! Imported {0} series into GE database ({1:.1f}s)".format(len(verified), elapsed))
