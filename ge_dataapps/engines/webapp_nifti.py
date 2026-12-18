@@ -306,41 +306,75 @@ def run(
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,
         )
 
-        def _on_timeout():
-            timed_out[0] = True
+        # Run CLI in its own process group so cancel and timeout reliably terminate all child processes.
+        import signal
+        try:
+            import queue as _queue
+        except ImportError:
+            import Queue as _queue
+
+        def _kill_proc_group(p):
             try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=5)
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
             except Exception:
                 try:
-                    proc.kill()
+                    p.terminate()
                 except Exception:
                     pass
-
-        timer = threading.Timer(timeout_secs, _on_timeout)
-        timer.daemon = True
-        timer.start()
-        try:
-            for raw_line in iter(proc.stdout.readline, ""):
-                if cancel_event is not None and cancel_event.is_set():
-                    proc.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except Exception:
                     try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    raise RuntimeError("Cancelled by user.")
-                ln = raw_line.rstrip("\r\n")
-                if ln:
-                    _log("  [{0}] {1}".format(app_id, ln))
+                        p.kill()
+                    except Exception:
+                        pass
+
+        line_q = _queue.Queue()
+
+        def _reader():
+            try:
+                for raw_line in iter(proc.stdout.readline, ""):
+                    line_q.put(raw_line)
+            finally:
+                line_q.put(None)
+
+        reader_thread = threading.Thread(target=_reader)
+        reader_thread.daemon = True
+        reader_thread.start()
+
+        deadline = time.time() + float(timeout_secs)
+        eof = False
+        while not eof:
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_proc_group(proc)
+                raise RuntimeError("Cancelled by user.")
+            if time.time() >= deadline:
+                timed_out[0] = True
+                _kill_proc_group(proc)
+                break
+            try:
+                raw_line = line_q.get(timeout=0.25)
+            except _queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if raw_line is None:
+                eof = True
+                break
+            ln = raw_line.rstrip("\r\n")
+            if ln:
+                _log("  [{0}] {1}".format(app_id, ln))
+        try:
             proc.stdout.close()
-            rc = proc.wait()
-        finally:
-            timer.cancel()
+        except Exception:
+            pass
+        rc = proc.wait()
 
         if timed_out[0]:
             raise RuntimeError("'{0}' CLI timed out after {1}s".format(app_id, timeout_secs))
@@ -350,8 +384,9 @@ def run(
         _check_cancel()
         _prog(0.75, "Converting output NIfTI volume(s) to GE Classic MR DICOM...")
 
-        # Structured --report artifact lookup (eliminates filename heuristics)
+        # Structured --report artifact lookup (eliminates filename heuristics; confines paths to out_dir)
         report_artifacts = {}
+        real_out_dir = os.path.realpath(out_dir)
         if descriptor is not None:
             if not os.path.isfile(report_path):
                 raise RuntimeError("'{0}' CLI did not write expected --report JSON at {1}".format(app_id, report_path))
@@ -361,7 +396,10 @@ def run(
                 role = art.get("role")
                 apath = art.get("path")
                 if role and apath and role not in report_artifacts:
-                    report_artifacts[role] = apath
+                    resolved = os.path.realpath(apath if os.path.isabs(apath) else os.path.join(out_dir, apath))
+                    if not (resolved == real_out_dir or resolved.startswith(real_out_dir + os.sep)):
+                        raise RuntimeError("Artifact path for role '{0}' escapes output directory: {1}".format(role, apath))
+                    report_artifacts[role] = resolved
 
         outputs_spec = manifest.get("outputs", [])
         volume_jobs = []
@@ -422,12 +460,15 @@ def run(
         base_desc = (primary_series.get("series_description") or "").strip()
 
         # Stage and validate ALL derived DICOM series completely BEFORE importing any into GE DB.
+        import numpy as _np
         staged_imports = []
         qc_source = None
         input_hdr_shape = None
+        input_hdr_affine = None
         if any(j.get("grid_check") == "exact-input" for j in volume_jobs):
-            in_data, _in_aff, _in_zooms = nifti_dicom.load_nifti(primary_nifti)
-            input_hdr_shape = in_data.shape[:3]
+            in_info = nifti_dicom.read_nifti(primary_nifti)
+            input_hdr_shape = tuple(in_info["data"].shape[:3])
+            input_hdr_affine = _np.asarray(in_info["affine"], dtype=_np.float64)
 
         for idx, job in enumerate(volume_jobs):
             out_spec = job["out_spec"]
@@ -440,11 +481,19 @@ def run(
             _log("Located output '{0}': {1}".format(out_spec["id"], out_nii))
 
             if job.get("grid_check") == "exact-input" and input_hdr_shape is not None:
-                out_data, _out_aff, _out_zooms = nifti_dicom.load_nifti(out_nii)
-                if out_data.shape[:3] != input_hdr_shape:
+                out_info = nifti_dicom.read_nifti(out_nii)
+                out_shape = tuple(out_info["data"].shape[:3])
+                out_affine = _np.asarray(out_info["affine"], dtype=_np.float64)
+                if out_shape != input_hdr_shape:
                     raise RuntimeError(
                         "Output '{0}' grid shape {1} does not match input shape {2} (grid_check=exact-input)".format(
-                            out_spec["id"], out_data.shape[:3], input_hdr_shape
+                            out_spec["id"], out_shape, input_hdr_shape
+                        )
+                    )
+                if input_hdr_affine is not None and not _np.allclose(out_affine, input_hdr_affine, atol=1e-3):
+                    raise RuntimeError(
+                        "Output '{0}' affine matrix does not match input geometry within 1e-3 mm (grid_check=exact-input)".format(
+                            out_spec["id"]
                         )
                     )
 
@@ -529,6 +578,12 @@ def run(
         updated_series = ge_db.list_series(exam_info["exam_id"])
         imported_uids = set(s["series_uid"] for s in imported_series)
         verified = [s for s in updated_series if s.get("series_uid") in imported_uids]
+        if len(verified) < len(imported_series):
+            raise RuntimeError(
+                "GE database verification found only {0} of {1} imported series.".format(
+                    len(verified), len(imported_series)
+                )
+            )
 
         elapsed = time.time() - t0
         _prog(1.0, "Complete! Imported {0} series into GE database ({1:.1f}s)".format(len(verified), elapsed))

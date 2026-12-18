@@ -134,7 +134,7 @@ def _load_multi_contrast_stack(dicom_files, timing_attr="TriggerTime"):
             ref_slices = [x[3] for x in sl]
             ref_datasets = [x[4] for x in sl]
     ras_affine, zooms = _build_stack_ras_affine_and_zooms(ref_datasets)
-    for_uid = str(getattr(ref_datasets[0], "FrameOfReferenceUID", "") or "shared")
+    for_uid = str(getattr(ref_datasets[0], "FrameOfReferenceUID", "") or "").strip()
     return np.array(timings, dtype=np.float64), np.stack(volumes, axis=-1), ref_slices, ref_datasets, ras_affine, zooms, for_uid
 
 
@@ -143,7 +143,7 @@ def find_qiba_cli(manifest, bundles_dir=None):
     env_bin = os.environ.get("NEURODESK_QIBA_MSK_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    cli_path = manifest_mod.find_asset_path(manifest, "qiba-msk-cli", bundles_dir=bundles_dir)
+    cli_path = manifest_mod.find_optional_asset_path(manifest, "qiba-msk-cli", bundles_dir=bundles_dir)
     if cli_path:
         return cli_path
     base = bundles_dir or manifest_mod.BUNDLES_DIR
@@ -218,10 +218,14 @@ def run(
         _write_nifti_f32(dess_nii, dess_rss, dess_aff, dess_zooms)
         _write_nifti_f32(t1rho_nii, t1rho_4d, t1rho_aff, t1rho_zooms)
 
+        if registration == "for-identity" and (not dess_for or not t1rho_for):
+            raise RuntimeError(
+                "Missing FrameOfReferenceUID on DESS or MAPSS T1rho series (required for --registration for-identity)."
+            )
         timings_payload = {
             "t1rho_times_ms": [float(x) for x in t1rho_ts],
-            "dess_for_uid": dess_for,
-            "t1rho_for_uid": t1rho_for,
+            "dess_for_uid": dess_for or None,
+            "t1rho_for_uid": t1rho_for or None,
             "dess_echo_count": int(len(dess_ts)),
         }
 
@@ -258,6 +262,8 @@ def run(
         if t2_nii:
             cmd.extend(["--mapss-t2", t2_nii])
 
+        import signal
+
         _prog(0.30, "Running unified neurodesk/webapps qiba-msk CLI ({0})...".format(registration))
         _log("Running: " + " ".join(cmd))
         proc = subprocess.Popen(
@@ -265,8 +271,26 @@ def run(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             universal_newlines=True,
+            start_new_session=True,
         )
-        out_text, _ = proc.communicate(timeout=1800)
+        deadline = time.time() + 1800.0
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.wait()
+                raise RuntimeError("Cancelled by user.")
+            if time.time() >= deadline:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.wait()
+                raise RuntimeError("qiba-msk CLI timed out after 1800s")
+            time.sleep(0.25)
+        out_text = proc.stdout.read() if proc.stdout else ""
         for line in out_text.splitlines():
             if line.strip():
                 _log("  [qiba-msk] " + line)

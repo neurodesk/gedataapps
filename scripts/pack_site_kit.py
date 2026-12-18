@@ -32,7 +32,16 @@ def _install_site_kit_script():
     return """#!/bin/bash
 set -euo pipefail
 KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
-INSTALL_DIR="${1:-/opt/gehc/mr_neurodesk_dataapps}"
+INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
+TRUSTED_PUBKEY="${KIT_DIR}/catalog/scanner-catalog.pub.pem"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --trusted-pubkey) TRUSTED_PUBKEY="$2"; shift 2 ;;
+    *) INSTALL_DIR="$1"; shift ;;
+  esac
+done
 
 mkdir -p "${INSTALL_DIR}/bundles" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/host_tools" "${INSTALL_DIR}/logs"
 rm -rf "${INSTALL_DIR}/ge_dataapps"
@@ -49,18 +58,22 @@ if [ -f "${KIT_DIR}/site-config.json" ] && [ ! -f "${INSTALL_DIR}/site-config.js
   cp "${KIT_DIR}/site-config.json" "${INSTALL_DIR}/site-config.json"
 fi
 
+chmod -R a+rX "${INSTALL_DIR}"
+chmod 700 "${INSTALL_DIR}/logs"
+
 for archive in "${KIT_DIR}/archives/"*.tar.gz; do
   [ -f "${archive}" ] || continue
   echo "Installing webapps archive: $(basename "${archive}")"
-  python3 "${INSTALL_DIR}/run_ge_dataapp" \\
+  bash "${INSTALL_DIR}/run_ge_dataapp" \\
     --bundles-dir "${INSTALL_DIR}/bundles" \\
     --install-archive "${archive}" \\
     --catalog "${KIT_DIR}/catalog/scanner-catalog.json" \\
     --catalog-sig "${KIT_DIR}/catalog/scanner-catalog.json.sig" \\
-    --pubkey "${KIT_DIR}/catalog/scanner-catalog.pub.pem" \\
+    --pubkey "${TRUSTED_PUBKEY}" \\
     --register
 done
 
+chmod -R a+rX "${INSTALL_DIR}/bundles"
 echo "Site kit installed to ${INSTALL_DIR}."
 """
 

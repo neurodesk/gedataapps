@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -28,9 +29,9 @@ GE_ADAPTER_CAPABILITIES = frozenset([
     "output.qc-report",
 ])
 
-_SAFE_ID = re.compile(r"^[a-z][a-z0-9-]*$")
-_SAFE_FIELD = re.compile(r"^[a-z][a-zA-Z0-9_-]*$")
-_SAFE_REL_PATH = re.compile(r"^(?![/\\])(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/-]+$")
+_SAFE_ID = re.compile(r"\A[a-z][a-z0-9-]*\Z")
+_SAFE_FIELD = re.compile(r"\A[a-z][a-zA-Z0-9_-]*\Z")
+_SAFE_REL_PATH = re.compile(r"\A(?![/\\])(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/-]+\Z")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 _VALID_PLACEHOLDER = re.compile(
     r"^(?:input:[a-z][a-zA-Z0-9_-]*|output_dir|output_file|report|opt:[a-z][a-zA-Z0-9_-]*|threads)$"
@@ -54,7 +55,7 @@ def _sha256_file(path):
 
 def canonical_json_bytes(value):
     """Deterministic sorted-key JSON serialization matching neurodesk/webapps scanner-catalog.mjs."""
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def descriptor_sha256(descriptor):
@@ -177,19 +178,30 @@ def validate_scanner_descriptor(descriptor):
     return descriptor
 
 
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
 def _ed25519_raw_pubkey_from_pem(pem_text):
     lines = [ln.strip() for ln in pem_text.strip().splitlines() if ln.strip() and not ln.startswith("-----")]
     der = base64.b64decode("".join(lines))
-    # Ed25519 SPKI DER ends with the 32-byte raw public key
-    if len(der) < 32:
-        raise ValueError("Invalid Ed25519 SPKI PEM public key")
-    return der[-32:]
+    if len(der) == 44 and der[:12] == _ED25519_SPKI_PREFIX:
+        return der[12:]
+    if len(der) == 32:
+        return der
+    raise ValueError("Invalid Ed25519 SPKI PEM public key (expected 44-byte RFC 8410 SPKI DER)")
 
 
 def verify_catalog_signature(catalog_data, sig_envelope, pubkey_pem):
     """Verify Ed25519 signature over canonical scanner-catalog.json bytes."""
     if not isinstance(sig_envelope, dict) or sig_envelope.get("algorithm") != "ed25519":
         raise ValueError("Invalid scanner-catalog signature envelope (expected algorithm='ed25519')")
+    if catalog_data.get("keyId") and sig_envelope.get("keyId"):
+        if sig_envelope["keyId"] != catalog_data["keyId"]:
+            raise ValueError(
+                "Signature keyId '{0}' does not match catalog keyId '{1}'".format(
+                    sig_envelope["keyId"], catalog_data["keyId"]
+                )
+            )
     sig_bytes = base64.b64decode(sig_envelope["signature"])
     if len(sig_bytes) != 64:
         raise ValueError("Ed25519 signature must be 64 bytes")
@@ -274,12 +286,31 @@ def _safe_extract_tar_gz(archive_path, dest_dir):
 
 def load_site_config(site_config_path=None):
     """Load site-specific series-naming hints and timing overrides (never stored in app descriptors)."""
-    path = site_config_path or os.environ.get("GE_DATAAPPS_SITE_CONFIG")
-    if not path or not os.path.isfile(path):
+    candidates = [
+        site_config_path,
+        os.environ.get("GE_DATAAPPS_SITE_CONFIG"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "site-config.json"),
+        "/opt/gehc/mr_neurodesk_dataapps/site-config.json",
+    ]
+    path = next((p for p in candidates if p and os.path.isfile(p)), None)
+    if not path:
         return {}
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     return data if isinstance(data, dict) else {}
+
+
+def _default_modality_hints(modality_hint):
+    key = (modality_hint or "").strip().lower()
+    if key == "flair":
+        return ["flair", "dark_fluid", "dark-fluid"], ["stir", "t1_flair", "t1-flair"]
+    if key in ("t1", "t1w"):
+        return ["t1", "mprage", "bravo", "fspgr", "tfe"], ["flair", "t2", "dwi"]
+    if key in ("t2", "t2w"):
+        return ["t2", "fse", "tse", "cube"], ["flair", "t1", "t2*"]
+    if key == "dwi":
+        return ["dwi", "dti", "diff"], ["adc", "trace", "fa"]
+    return ([modality_hint], []) if modality_hint else ([], [])
 
 
 def find_installed_scanner_descriptors(bundles_dir):
@@ -288,20 +319,27 @@ def find_installed_scanner_descriptors(bundles_dir):
     if not bundles_dir or not os.path.isdir(bundles_dir):
         return found
     for name in sorted(os.listdir(bundles_dir)):
+        if name.startswith("."):
+            continue
         app_root = os.path.join(bundles_dir, name)
         if not os.path.isdir(app_root):
             continue
         direct = os.path.join(app_root, "scanner.json")
         candidates = [direct]
         for child in sorted(os.listdir(app_root)):
+            if child.startswith("."):
+                continue
             sub = os.path.join(app_root, child, "scanner.json")
             if os.path.isfile(sub):
                 candidates.append(sub)
         for cand in candidates:
             if os.path.isfile(cand):
-                with open(cand, "r", encoding="utf-8") as fh:
-                    desc = validate_scanner_descriptor(json.load(fh))
-                found[desc["app"]] = (desc, os.path.dirname(cand))
+                try:
+                    with open(cand, "r", encoding="utf-8") as fh:
+                        desc = validate_scanner_descriptor(json.load(fh))
+                    found[desc["app"]] = (desc, os.path.dirname(cand))
+                except Exception as exc:
+                    sys.stderr.write("Warning: skipping invalid scanner descriptor {0}: {1}\n".format(cand, exc))
                 break
     return found
 
@@ -316,14 +354,24 @@ def descriptor_to_manifest(descriptor, scanner_root, site_config=None):
     roles = []
     for inp in descriptor["inputs"]:
         rid = inp["role"]
+        # Exclude non-series dcm2niix sidecars from selectable DICOM roles.
+        if inp.get("kind") == "sidecar":
+            continue
+        inp_type = inp.get("type", "")
+        if inp_type and inp_type not in ("neuro:volume", "file", "files"):
+            continue
+        if rid in ("bval", "bvec", "sidecar", "json"):
+            continue
         hints = list(app_hints.get(rid, []))
+        default_desc, default_excl = _default_modality_hints(inp.get("modalityHint"))
         if not hints and inp.get("modalityHint"):
-            hints = list(global_modality_hints.get(inp["modalityHint"], [inp["modalityHint"]]))
+            hints = list(global_modality_hints.get(inp["modalityHint"], default_desc))
         roles.append({
             "id": rid,
             "required": bool(inp.get("required", True)),
             "min_contrasts": int(inp.get("minContrasts", 1)),
-            "series_description_hints": hints,
+            "description_hints": hints,
+            "exclude_hints": default_excl,
         })
 
     options = []

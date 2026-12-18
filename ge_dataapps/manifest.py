@@ -137,6 +137,19 @@ def bundle_dir_for(app_id, bundles_dir=None):
     return os.path.join(bundles_dir or BUNDLES_DIR, app_id)
 
 
+def find_optional_asset_path(manifest, asset_id, bundles_dir=None, include_system_fallbacks=True):
+    """Like find_asset_path, but returns None instead of KeyError when asset_id is not declared."""
+    try:
+        return find_asset_path(
+            manifest,
+            asset_id,
+            bundles_dir=bundles_dir,
+            include_system_fallbacks=include_system_fallbacks,
+        )
+    except KeyError:
+        return None
+
+
 def find_asset_path(manifest, asset_id, bundles_dir=None, include_system_fallbacks=True):
     if asset_id == "scanner-cli" and manifest.get("webapp", {}).get("cli_path"):
         cli_path = manifest["webapp"]["cli_path"]
