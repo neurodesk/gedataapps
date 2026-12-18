@@ -53,8 +53,6 @@ jobs:
 
   test-mr31-baseline:
     runs-on: ubuntu-latest
-    container:
-      image: opensuse/leap:15.6
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,9 +60,13 @@ jobs:
 
       - name: Verify Python 3.6 + glibc 2.38 baseline compatibility (GE MR31.0 / SLES 15 SP6)
         run: |
-          ldd --version | head -n 2
-          python3 --version
-          python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py
-          python3 scripts/package_offline_bundle.py --app probe --tag ci --out-dir dist/ci-mr31
-          tar -xzf dist/ci-mr31/neurodesk-gedataapps-probe-ci-linux-x64.tar.gz -C dist/ci-mr31
-          python3 dist/ci-mr31/neurodesk-gedataapps-probe-ci-linux-x64/run_ge_dataapp --self-check probe
+          docker run --rm -v "$PWD:/work:ro" opensuse/leap:15.6 bash -euo pipefail -c '
+            ldd --version | head -n 2
+            python3 --version
+            cp -r /work /tmp/gedataapps
+            cd /tmp/gedataapps
+            python3 -m py_compile ge_dataapps/*.py ge_dataapps/engines/*.py scripts/*.py
+            python3 scripts/package_offline_bundle.py --adapter --no-dcm2niix --tag ci --out-dir dist/ci-mr31
+            python3 -c "import tarfile; tarfile.open(\"dist/ci-mr31/neurodesk-gedataapps-adapter-ci-linux-x64.tar.gz\").extractall(\"dist/ci-mr31\")"
+            python3 dist/ci-mr31/neurodesk-gedataapps-adapter-ci-linux-x64/run_ge_dataapp --self-check probe
+          '
