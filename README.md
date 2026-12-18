@@ -24,29 +24,51 @@ Every app reads DICOM series strictly **read-only** from the GE Image Database (
 | `totalsegmentator` | **TotalSegmentator** | `webapp` (ONNX) | Body / Brain MR | MR Structures Labels | Whole-body & abdominal MRI segmentation |
 | `tumour-report` | **TumourReport** | `webapp` (ONNX) | Brain MR | Tumour Mask, Brain Mask, QC Summary | Neuro-oncology tumour & brain segmentation + QC report |
 
-## Architecture
+## Architecture: App-Agnostic GE SIGNAWorks Adapter
+
+This repository contains **only GE SIGNAWorks scanner wrapper code** (zero duplicated application manifests for `neurodesk/webapps` apps):
+
+- **Install the adapter once** (`neurodesk-gedataapps-adapter-<tag>-linux-x64.tar.gz`, which includes the GE DB/DICOM runtime, built-in `probe`, and host-owned `dcm2niix`).
+- **Drop in untouched `neurodesk/webapps` Linux x64 CLI archives** carrying a `scanner.json` descriptor via:
+  ```bash
+  /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp \
+    --install-archive <app>-<ver>-linux-x64.tar.gz \
+    --catalog scanner-catalog.json \
+    --catalog-sig scanner-catalog.json.sig \
+    --pubkey neurodesk-scanner.pub.pem \
+    --register
+  ```
+  The adapter verifies the Ed25519 signature on `scanner-catalog.json`, checks the archive SHA-256 and upstream `manifest.json`, validates `scanner.json`, runs `--self-check`, creates `/opt/gehc/mr_neurodesk_dataapps/bin/run_<app>`, and registers the app in GE Nuevo Browser.
+- **Single-file USB transfer (site kits):** For air-gapped hospitals that prefer one transfer tarball, bundle the adapter + chosen untouched `webapps` archives + signed catalog without rebuilding any app:
+  ```bash
+  python3 scripts/pack_site_kit.py \
+    --out site-kit.tar.gz \
+    --catalog scanner-catalog.json \
+    --catalog-sig scanner-catalog.json.sig \
+    --pubkey neurodesk-scanner.pub.pem \
+    --archive n4-0.1.20261218-linux-x64.tar.gz
+  ```
+- **Site-specific series naming hints:** Place vendor/site series-description hints in `/opt/gehc/mr_neurodesk_dataapps/site_config.json` (or pass `--site-config <file>`).
 
 ```
 GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
   │  writes $SDC_SELECTION_FILE
   ▼
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp [--app <id>]
-  ├── apps/<id>/app.toml      Declarative manifest (inputs, options, outputs, pinned Linux x64 SHA-256 assets)
+  ├── bundles/<id>/scanner.json  Upstream run contract stamped into untouched neurodesk/webapps CLI archives
+  ├── host_tools/dcm2niix        Single host-owned dcm2niix capability
   ├── ge_dataapps/
-  │   ├── toml_lite.py        Zero-dependency TOML parser (compatible with GE's Python 3.6)
-  │   ├── manifest.py         Manifest validator, option expander, SHA-256 bundle installer & self-check
-  │   ├── ge_db.py            PostgreSQL dbexpress queries, $SDC_SELECTION_FILE parser, read-only `pathExtract <Ex#> <Se#>`
-  │   │                       lookup, role matcher, and `.sdcopen` hot-folder (`moveDICOM`) / `dbExpressInstall` importer
-  │   ├── nifti_dicom.py      Pure-Python/NumPy/SciPy NIfTI-1 reader & GE Classic MR DICOM writer
-  │   │                       (source-slices LPS->RAS, nifti-grid, 4D DWI, label-map, quantitative-map, 512x512 QC report)
+  │   ├── scanner_descriptor.py  scanner.json validator, Ed25519 catalog verification, safe drop-in installer & built-in probe
+  │   ├── host_tools.py          Host-owned dcm2niix pin & lookup
+  │   ├── manifest.py            Discovers built-in probe + installed scanner.json archives + legacy manifests
+  │   ├── ge_db.py               PostgreSQL dbexpress queries, $SDC_SELECTION_FILE parser, read-only pathExtract & .sdcopen/dbExpressInstall import
+  │   ├── nifti_dicom.py         Pure-Python/NumPy/SciPy NIfTI-1 reader & GE Classic MR DICOM writer
   │   ├── engines/
-  │   │   ├── webapp_nifti.py Universal engine driving all 12 neurodesk/webapps Linux x64 CLIs from app.toml
-  │   │   ├── qsmxt.py        QSMxT BIDS/dcm2niix + clinical 12-bit ppb windowing (W=300, L=0)
-  │   │   ├── qiba_msk.py     DOSMA goyal_sagittal.onnx knee cartilage segmentation + MAPSS T1rho/T2 fitting
-  │   │   └── probe.py        De-identified GE DICOM tag & geometry inspector
-  │   ├── gui.py              Native GTK3 Data App suite UI (dynamic role pickers, option dropdowns, bundle installer)
-  │   └── cli.py              Unified GUI + headless CLI (`--app`, `--list-apps`, `--install-bundle`, `--self-check`, `--cli`)
-  └── run_qsmxt_dataapp       Backwards-compatible QSMxT launcher shim
+  │   │   ├── webapp_nifti.py    Generic engine driving any scanner.json CLI with --report, grid-check & timeout enforcement
+  │   │   └── probe.py           Built-in de-identified GE DICOM tag & geometry inspector
+  │   ├── gui.py                 Native GTK3 Data App suite UI
+  │   └── cli.py                 Unified GUI + headless CLI (--install-archive, --list-apps, --self-check, --cli)
+  └── scripts/pack_site_kit.py   Single-file USB site-kit bundler
 ```
 
 ## Installation on GE SIGNAWorks (MR31.0 / SignaWorksSDK VM)

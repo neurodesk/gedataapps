@@ -12,7 +12,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-from . import toml_lite
+from . import host_tools, scanner_descriptor, toml_lite
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APPS_DIR = os.environ.get("GE_DATAAPPS_APPS_DIR", os.path.join(REPO_ROOT, "apps"))
@@ -22,32 +22,48 @@ BUNDLES_DIR = os.environ.get(
 )
 
 
-def list_app_ids(apps_dir=None):
+def list_app_ids(apps_dir=None, bundles_dir=None):
     base = apps_dir or APPS_DIR
-    if not os.path.isdir(base):
-        return []
-    out = []
-    for name in sorted(os.listdir(base)):
-        p = os.path.join(base, name, "app.toml")
-        if os.path.isfile(p):
-            out.append(name)
-    return out
+    bdir = bundles_dir or BUNDLES_DIR
+    ids = set(["probe"])
+    if os.path.isdir(base):
+        for name in os.listdir(base):
+            p = os.path.join(base, name, "app.toml")
+            if os.path.isfile(p):
+                ids.add(name)
+    for app_id in scanner_descriptor.find_installed_scanner_descriptors(bdir).keys():
+        ids.add(app_id)
+    return sorted(ids)
 
 
-def load_manifest(app_id, apps_dir=None):
+def load_manifest(app_id, apps_dir=None, bundles_dir=None, site_config_path=None):
+    bdir = bundles_dir or BUNDLES_DIR
+    installed = scanner_descriptor.find_installed_scanner_descriptors(bdir)
+    if app_id in installed:
+        desc, root = installed[app_id]
+        site_cfg = scanner_descriptor.load_site_config(site_config_path)
+        return scanner_descriptor.descriptor_to_manifest(desc, root, site_config=site_cfg)
+
     base = apps_dir or APPS_DIR
     path = os.path.join(base, app_id, "app.toml")
-    if not os.path.isfile(path):
-        raise FileNotFoundError("App manifest not found: {0}".format(path))
-    data = toml_lite.load_file(path)
-    data["_manifest_path"] = path
-    data["_app_dir"] = os.path.dirname(path)
-    validate_manifest(data)
-    return data
+    if os.path.isfile(path):
+        data = toml_lite.load_file(path)
+        data["_manifest_path"] = path
+        data["_app_dir"] = os.path.dirname(path)
+        validate_manifest(data)
+        return data
+
+    if app_id == "probe":
+        return scanner_descriptor.builtin_probe_manifest(REPO_ROOT)
+
+    raise FileNotFoundError("App manifest or installed scanner.json not found for '{0}'".format(app_id))
 
 
-def load_all_manifests(apps_dir=None):
-    return [load_manifest(aid, apps_dir=apps_dir) for aid in list_app_ids(apps_dir=apps_dir)]
+def load_all_manifests(apps_dir=None, bundles_dir=None, site_config_path=None):
+    return [
+        load_manifest(aid, apps_dir=apps_dir, bundles_dir=bundles_dir, site_config_path=site_config_path)
+        for aid in list_app_ids(apps_dir=apps_dir, bundles_dir=bundles_dir)
+    ]
 
 
 def validate_manifest(m):
@@ -122,8 +138,17 @@ def bundle_dir_for(app_id, bundles_dir=None):
 
 
 def find_asset_path(manifest, asset_id, bundles_dir=None, include_system_fallbacks=True):
+    if asset_id == "scanner-cli" and manifest.get("webapp", {}).get("cli_path"):
+        cli_path = manifest["webapp"]["cli_path"]
+        return cli_path if os.path.isfile(cli_path) else None
+    if asset_id == "dcm2niix":
+        host_hit = host_tools.find_dcm2niix(bundles_dir=bundles_dir, include_system_fallbacks=False)
+        if host_hit:
+            return host_hit
     asset = next((a for a in manifest.get("assets", []) if a.get("id") == asset_id), None)
     if asset is None:
+        if asset_id == "dcm2niix":
+            return host_tools.find_dcm2niix(bundles_dir=bundles_dir, include_system_fallbacks=include_system_fallbacks)
         raise KeyError("Asset '{0}' not declared in manifest '{1}'".format(asset_id, manifest["id"]))
 
     rel = asset["relative_path"]
@@ -311,7 +336,9 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, self_co
 
 def run_self_check(app_id, bundles_dir=None, apps_dir=None):
     """Run the app's declared [self_check] command (and verify pinned file_sha256 assets)."""
-    manifest = load_manifest(app_id, apps_dir=apps_dir)
+    manifest = load_manifest(app_id, apps_dir=apps_dir, bundles_dir=bundles_dir)
+    if manifest.get("_scanner_root"):
+        scanner_descriptor.verify_upstream_manifest(manifest["_scanner_root"])
     for asset in manifest.get("assets", []):
         exp_fsha = (asset.get("file_sha256") or "").lower()
         if exp_fsha:
@@ -335,9 +362,9 @@ def run_self_check(app_id, bundles_dir=None, apps_dir=None):
     if not cmd_rel:
         return {"app_id": app_id, "ok": True, "output": "Asset integrity verified (no external CLI self-check required)."}
 
-    # Resolve command path via bundle dir or system PATH
+    # Resolve command path via absolute scanner.json path, bundle dir, or system PATH
     bdir = bundle_dir_for(app_id, bundles_dir=bundles_dir)
-    cmd_path = os.path.join(bdir, cmd_rel)
+    cmd_path = cmd_rel if os.path.isabs(cmd_rel) else os.path.join(bdir, cmd_rel)
     if not os.path.isfile(cmd_path):
         cmd_path = shutil.which(os.path.basename(cmd_rel))
     if not cmd_path or not os.path.isfile(cmd_path):

@@ -315,7 +315,14 @@ class TestUninstallScript(unittest.TestCase):
         with open(os.path.join(install_dir, "logs", "sample.log"), "w", encoding="utf-8") as fh:
             fh.write("log line\n")
         for aid in app_ids:
-            shutil.copytree(os.path.join(REPO_ROOT, "apps", aid), os.path.join(install_dir, "apps", aid))
+            src_app = os.path.join(REPO_ROOT, "apps", aid)
+            dst_app = os.path.join(install_dir, "apps", aid)
+            if os.path.isdir(src_app):
+                shutil.copytree(src_app, dst_app)
+            else:
+                os.makedirs(dst_app, exist_ok=True)
+                with open(os.path.join(dst_app, "app.toml"), "w", encoding="utf-8") as fh:
+                    fh.write('id = "{0}"\n[ge]\napp_name = "{1}"\ndescription = "{0}"\n'.format(aid, aid.upper()))
             os.makedirs(os.path.join(install_dir, "bundles", aid), exist_ok=True)
             wrapper = os.path.join(install_dir, "bin", "run_" + aid.replace("-", "_"))
             with open(wrapper, "w", encoding="utf-8") as fh:
@@ -468,10 +475,10 @@ class TestUninstallScript(unittest.TestCase):
         )
 
         # Shared dirs and files must be readable/traversable by group/other (sdc) even under umask 077
-        for d in (target, os.path.join(target, "apps"), os.path.join(target, "apps", "probe"), os.path.join(target, "bin"), os.path.join(target, "ge_dataapps")):
+        for d in (target, os.path.join(target, "apps"), os.path.join(target, "bin"), os.path.join(target, "ge_dataapps")):
             mode = stat.S_IMODE(os.stat(d).st_mode)
             self.assertEqual(mode & 0o055, 0o055, msg="Expected go+rx on {0}, got {1:o}".format(d, mode))
-        for f in (os.path.join(target, "apps", "probe", "app.toml"), os.path.join(target, "ge_dataapps", "__init__.py")):
+        for f in (os.path.join(target, "ge_dataapps", "__init__.py"), os.path.join(target, "ge_dataapps", "scanner_descriptor.py")):
             mode = stat.S_IMODE(os.stat(f).st_mode)
             self.assertEqual(mode & 0o044, 0o044, msg="Expected go+r on {0}, got {1:o}".format(f, mode))
         for x in (os.path.join(target, "run_ge_dataapp"), os.path.join(target, "bin", "run_probe"), os.path.join(target, "uninstall.sh")):

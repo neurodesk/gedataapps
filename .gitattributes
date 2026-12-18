@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+run_ge_dataapp text eol=lf
+run_qsmxt_dataapp text eol=lf

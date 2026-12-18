@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""End-to-end tests for drop-in webapps archive install, Ed25519 catalog verification, and site-kit packing."""
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from ge_dataapps import manifest as mmod, scanner_descriptor
+from scripts import pack_site_kit
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _build_fake_webapps_archive(dest_tar, app_id="demo-app", include_symlink=False, bad_manifest=False):
+    stage = tempfile.mkdtemp(prefix="fake_webapp_")
+    try:
+        top = os.path.join(stage, "{0}-0.1.20261218-linux-x64".format(app_id))
+        os.makedirs(top, exist_ok=True)
+        exe = os.path.join(top, app_id)
+        with open(exe, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\nif [ \"$1\" = \"self-check\" ]; then echo '{\"ok\":true}'; exit 0; fi\nexit 0\n")
+        os.chmod(exe, 0o755)
+        with open(os.path.join(top, "LICENSE"), "w", encoding="utf-8") as fh:
+            fh.write("Apache-2.0\n")
+        with open(os.path.join(top, "NOTICE"), "w", encoding="utf-8") as fh:
+            fh.write("Neurodesk\n")
+        descriptor = {
+            "schemaVersion": 1,
+            "app": app_id,
+            "operation": "run",
+            "version": "0.1.20261218",
+            "target": "linux-x64",
+            "executable": app_id,
+            "archiveLayout": "single-top-dir",
+            "displayName": "DemoApp",
+            "description": "Drop-in test app",
+            "notices": ["LICENSE", "NOTICE"],
+            "selfCheck": {"args": ["self-check"], "minFreeRamMiB": 512},
+            "invocation": {
+                "args": ["{input:image}", "{output_dir}", "--report", "{report}"],
+                "timeoutSecs": 60,
+                "capabilities": ["input.3d-nifti"],
+                "reportFlag": "--report",
+            },
+            "inputs": [{
+                "role": "image",
+                "required": True,
+                "type": "neuro:volume",
+                "formats": ["nifti"],
+                "description": "3D MRI",
+                "allowEnhancedMr": True,
+                "minContrasts": 1,
+            }],
+            "options": [],
+            "outputs": [{
+                "role": "image",
+                "encoding": "intensity-image",
+                "mediaType": "application/gzip",
+                "space": "input",
+                "seriesDescription": "Demo output",
+                "derivationDescription": "Derived by DemoApp",
+                "gridMode": "source-slices",
+                "gridCheck": "exact-input",
+                "minInBoundsPercent": 50,
+                "requireNonzeroVoxels": True,
+                "allowEmptyMask": False,
+                "required": True,
+            }],
+        }
+        with open(os.path.join(top, "scanner.json"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(descriptor, indent=2, sort_keys=True) + "\n")
+
+        files = []
+        for fn in sorted(os.listdir(top)):
+            full = os.path.join(top, fn)
+            with open(full, "rb") as fh:
+                data = fh.read()
+            files.append({
+                "path": fn,
+                "bytes": len(data),
+                "sha256": ("0" * 64) if (bad_manifest and fn == app_id) else _sha256_bytes(data),
+            })
+        with open(os.path.join(top, "manifest.json"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"schema": 1, "version": "0.1.20261218", "target": "linux-x64", "files": files}, indent=2) + "\n")
+
+        with tarfile.open(dest_tar, "w:gz") as tf:
+            for fn in sorted(os.listdir(top)):
+                tf.add(os.path.join(top, fn), arcname=os.path.basename(top) + "/" + fn)
+            if include_symlink:
+                info = tarfile.TarInfo(os.path.basename(top) + "/evil_link")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tf.addfile(info)
+        return descriptor
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+class TestScannerDescriptorAdapter(unittest.TestCase):
+    def test_signed_catalog_install_discovery_and_site_kit(self):
+        try:
+            from nacl.signing import SigningKey
+        except ImportError:
+            self.skipTest("PyNaCl required for Ed25519 test")
+
+        tmp = tempfile.mkdtemp(prefix="ge_dropin_test_")
+        try:
+            archive = os.path.join(tmp, "demo-app-0.1.20261218-linux-x64.tar.gz")
+            descriptor = _build_fake_webapps_archive(archive)
+            with open(archive, "rb") as fh:
+                archive_sha = _sha256_bytes(fh.read())
+
+            sk = SigningKey.generate()
+            raw_pub = bytes(sk.verify_key)
+            # Standard Ed25519 SPKI DER header (12 bytes) + 32-byte raw key
+            spki_der = bytes.fromhex("302a300506032b6570032100") + raw_pub
+            pub_pem = "-----BEGIN PUBLIC KEY-----\n{0}\n-----END PUBLIC KEY-----\n".format(
+                base64.b64encode(spki_der).decode("ascii")
+            )
+            pub_path = os.path.join(tmp, "pub.pem")
+            with open(pub_path, "w", encoding="utf-8") as fh:
+                fh.write(pub_pem)
+
+            catalog = {
+                "schemaVersion": 1,
+                "repository": "neurodesk/webapps",
+                "keyId": "test-key",
+                "apps": {
+                    "demo-app": {
+                        "app": "demo-app",
+                        "displayName": "DemoApp",
+                        "description": "Drop-in test app",
+                        "archives": [{
+                            "target": "linux-x64",
+                            "version": "0.1.20261218",
+                            "url": "https://example.test/demo-app.tar.gz",
+                            "sha256": archive_sha,
+                            "bytes": os.path.getsize(archive),
+                            "descriptorSha256": scanner_descriptor.descriptor_sha256(descriptor),
+                            "descriptor": descriptor,
+                        }],
+                    }
+                },
+            }
+            cat_path = os.path.join(tmp, "scanner-catalog.json")
+            with open(cat_path, "wb") as fh:
+                fh.write(scanner_descriptor.canonical_json_bytes(catalog))
+            sig_bytes = sk.sign(scanner_descriptor.canonical_json_bytes(catalog)).signature
+            sig_path = os.path.join(tmp, "scanner-catalog.json.sig")
+            with open(sig_path, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1, "algorithm": "ed25519", "keyId": "test-key", "signature": base64.b64encode(sig_bytes).decode("ascii")}, fh)
+
+            bundles_dir = os.path.join(tmp, "bundles")
+            bin_dir = os.path.join(tmp, "bin")
+            res = scanner_descriptor.install_webapps_archive(
+                archive_path=archive,
+                bundles_dir=bundles_dir,
+                catalog_path=cat_path,
+                sig_path=sig_path,
+                pubkey_pem=pub_pem,
+                bin_dir=bin_dir,
+                launcher_path="/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp",
+            )
+            self.assertEqual(res["app"], "demo-app")
+            self.assertTrue(os.path.isfile(os.path.join(bin_dir, "run_demo_app")))
+            self.assertIn("demo-app", mmod.list_app_ids(bundles_dir=bundles_dir))
+            sc = mmod.run_self_check("demo-app", bundles_dir=bundles_dir)
+            self.assertTrue(sc["ok"], msg=sc)
+
+            # Tampered catalog must fail Ed25519 verification
+            bad_cat = os.path.join(tmp, "bad-catalog.json")
+            tampered = dict(catalog)
+            tampered["keyId"] = "evil-key"
+            with open(bad_cat, "wb") as fh:
+                fh.write(scanner_descriptor.canonical_json_bytes(tampered))
+            with self.assertRaises(Exception):
+                scanner_descriptor.install_webapps_archive(
+                    archive_path=archive,
+                    bundles_dir=bundles_dir,
+                    catalog_path=bad_cat,
+                    sig_path=sig_path,
+                    pubkey_pem=pub_pem,
+                )
+
+            # Single-file site-kit bundler keeps webapps archive untouched
+            kit_out = os.path.join(tmp, "site-kit.tar.gz")
+            pack_site_kit.pack_site_kit(
+                archives=[archive],
+                catalog_path=cat_path,
+                sig_path=sig_path,
+                pubkey_path=pub_path,
+                out_path=kit_out,
+            )
+            self.assertTrue(os.path.isfile(kit_out))
+            self.assertTrue(os.path.isfile(kit_out + ".sha256"))
+            with tarfile.open(kit_out, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertTrue(any(n.endswith("/install-site-kit.sh") for n in names))
+                self.assertTrue(any(n.endswith("/archives/demo-app-0.1.20261218-linux-x64.tar.gz") for n in names))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_rejects_symlinks_and_corrupted_upstream_manifest(self):
+        tmp = tempfile.mkdtemp(prefix="ge_dropin_neg_")
+        try:
+            sym_arc = os.path.join(tmp, "sym.tar.gz")
+            _build_fake_webapps_archive(sym_arc, include_symlink=True)
+            with self.assertRaises(ValueError):
+                scanner_descriptor.install_webapps_archive(sym_arc, os.path.join(tmp, "b1"), allow_unverified=True)
+
+            bad_arc = os.path.join(tmp, "bad.tar.gz")
+            _build_fake_webapps_archive(bad_arc, bad_manifest=True)
+            with self.assertRaises(RuntimeError):
+                scanner_descriptor.install_webapps_archive(bad_arc, os.path.join(tmp, "b2"), allow_unverified=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

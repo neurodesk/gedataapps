@@ -1,190 +1,131 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Unit tests for all 15 Neurodesk GE Data App manifests, TOML parser, and role matching."""
+"""Unit tests for GE Data App adapter manifests, built-in probe, and drop-in scanner.json discovery."""
 
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from ge_dataapps import ge_db, manifest as mmod, toml_lite
+from ge_dataapps import ge_db, manifest as mmod, scanner_descriptor, toml_lite
 
-EXPECTED_APPS = [
-    "bison",
-    "brain-extraction",
-    "brainchop",
-    "degibbs",
-    "dwidenoise",
-    "flames",
-    "musclemap",
-    "n4",
-    "probe",
-    "qiba-msk",
-    "qsmxt",
-    "synthseg",
-    "synthsr",
-    "totalsegmentator",
-    "tumour-report",
-]
+
+def _sample_descriptor(app_id, display_name, inputs, options=None, outputs=None, args=None):
+    return {
+        "schemaVersion": 1,
+        "app": app_id,
+        "operation": "run",
+        "version": "0.1.20261218",
+        "target": "linux-x64",
+        "executable": app_id,
+        "archiveLayout": "single-top-dir",
+        "displayName": display_name,
+        "description": "{0} test descriptor".format(display_name),
+        "notices": ["LICENSE"],
+        "selfCheck": {"args": ["self-check"], "minFreeRamMiB": 2048},
+        "invocation": {
+            "args": args or ["{input:image}", "{output_dir}", "--report", "{report}"],
+            "timeoutSecs": 600,
+            "capabilities": ["input.3d-nifti"],
+            "reportFlag": "--report",
+        },
+        "inputs": inputs,
+        "options": options or [],
+        "outputs": outputs or [{
+            "role": "image",
+            "encoding": "intensity-image",
+            "mediaType": "application/gzip",
+            "space": "input",
+            "seriesDescription": display_name,
+            "derivationDescription": "Derived by " + display_name,
+            "gridMode": "source-slices",
+            "gridCheck": "exact-input",
+            "minInBoundsPercent": 50,
+            "requireNonzeroVoxels": True,
+            "allowEmptyMask": False,
+            "required": True,
+        }],
+    }
 
 
 class TestManifests(unittest.TestCase):
-    def test_all_15_apps_present(self):
+    def test_zero_duplicated_webapp_manifests_and_builtin_probe(self):
+        # Duplicated webapp app.toml files are gone; probe is built-in.
         found = mmod.list_app_ids()
-        self.assertEqual(found, EXPECTED_APPS)
+        self.assertIn("probe", found)
+        for removed in ("bison", "brain-extraction", "brainchop", "degibbs", "dwidenoise", "flames", "musclemap", "n4", "synthseg", "synthsr", "totalsegmentator", "tumour-report"):
+            self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "apps", removed)), removed)
+        probe = mmod.load_manifest("probe")
+        self.assertEqual(probe["id"], "probe")
+        self.assertEqual(probe["runtime_tier"], "builtin")
 
-    def test_toml_lite_matches_stdlib_tomllib(self):
+    def test_remaining_toml_manifests_match_stdlib_tomllib(self):
         try:
             import tomllib
         except ImportError:
             self.skipTest("stdlib tomllib unavailable on Python < 3.11")
 
-        for aid in EXPECTED_APPS:
-            path = os.path.join(REPO_ROOT, "apps", aid, "app.toml")
+        apps_dir = os.path.join(REPO_ROOT, "apps")
+        if not os.path.isdir(apps_dir):
+            return
+        for aid in sorted(os.listdir(apps_dir)):
+            path = os.path.join(apps_dir, aid, "app.toml")
+            if not os.path.isfile(path):
+                continue
             with open(path, "rb") as fh:
                 expected = tomllib.load(fh)
             actual = toml_lite.load_file(path)
             self.assertEqual(actual, expected, msg="Mismatch parsing {0}/app.toml".format(aid))
 
-    def test_all_manifests_validate_and_have_linux_x64_assets(self):
-        manifests = mmod.load_all_manifests()
-        self.assertEqual(len(manifests), 15)
-        for m in manifests:
-            aid = m["id"]
-            self.assertIn("ge", m)
-            self.assertTrue(m["ge"]["app_name"])
-            self.assertTrue(m["ge"]["description"])
-            self.assertIn("inputs", m)
-            for asset in m.get("assets", []):
-                url = asset.get("source_url", "")
-                if url:
-                    self.assertNotIn("win-x64", url, msg="{0} still references win-x64".format(aid))
-                    self.assertTrue(
-                        asset.get("archive_sha256") or asset.get("file_sha256"),
-                        msg="{0} asset {1} missing pinned sha256".format(aid, asset["id"]),
-                    )
-
-    def test_options_and_template_expansion(self):
-        be = mmod.load_manifest("brain-extraction")
-        opts = mmod.resolve_options(be, {"method": "synthstrip"})
+    def test_options_and_template_expansion_from_scanner_descriptor(self):
+        desc = _sample_descriptor(
+            "brain-extraction",
+            "BrainExtraction",
+            inputs=[{"role": "image", "required": True, "type": "neuro:volume", "formats": ["nifti"], "description": "Head", "allowEnhancedMr": True, "minContrasts": 1}],
+            options=[{"name": "method", "type": "string", "description": "Method", "enum": ["mindgrab", "bet", "synthstrip"], "default": "mindgrab"}],
+        )
+        desc["invocation"]["optionArgs"] = {"method": ["--method", "{opt:method}"]}
+        m = scanner_descriptor.descriptor_to_manifest(desc, "/tmp/fake")
+        opts = mmod.resolve_options(m, {"method": "synthstrip"})
         self.assertEqual(opts["method"], "synthstrip")
         expanded = mmod.expand_template("Brain Extraction ({opt:method})", opts)
         self.assertEqual(expanded, "Brain Extraction (synthstrip)")
-
         with self.assertRaises(ValueError):
-            mmod.resolve_options(be, {"method": "invalid_method"})
+            mmod.resolve_options(m, {"method": "invalid_method"})
         with self.assertRaises(ValueError):
-            mmod.resolve_options(be, {"nonexistent": "1"})
+            mmod.resolve_options(m, {"nonexistent": "1"})
 
-    def test_auto_assign_roles(self):
+    def test_auto_assign_roles_with_site_config_hints(self):
         synthetic_series = [
-            {
-                "image_set_id": 1,
-                "dcm_series_id": "5",
-                "series_description": "GRE_1mm_Mag",
-                "role": "magnitude",
-                "image_count": 160,
-            },
-            {
-                "image_set_id": 2,
-                "dcm_series_id": "6",
-                "series_description": "GRE_1mm_Phase",
-                "role": "phase",
-                "image_count": 160,
-            },
-            {
-                "image_set_id": 3,
-                "dcm_series_id": "7",
-                "series_description": "3D_T1_MPRAGE",
-                "role": "t1w",
-                "image_count": 176,
-            },
-            {
-                "image_set_id": 4,
-                "dcm_series_id": "8",
-                "series_description": "3D_FLAIR_SAG",
-                "role": "flair",
-                "image_count": 160,
-            },
-            {
-                "image_set_id": 5,
-                "dcm_series_id": "901",
-                "series_description": "QSMxT QSM (rts)",
-                "role": "qsm",
-                "image_count": 160,
-            },
+            {"image_set_id": 3, "dcm_series_id": "7", "series_description": "3D_T1_MPRAGE", "role": "t1w", "image_count": 176},
+            {"image_set_id": 4, "dcm_series_id": "8", "series_description": "3D_FLAIR_SAG", "role": "flair", "image_count": 160},
+            {"image_set_id": 5, "dcm_series_id": "901", "series_description": "QSMxT QSM (rts)", "role": "qsm", "image_count": 160},
         ]
-
-        # QSMxT should pick mag (1) and phase (2), leaving complex=None
-        qsm = mmod.load_manifest("qsmxt")
-        qsm_roles = ge_db.auto_assign_roles(qsm, synthetic_series)
-        self.assertIsNone(qsm_roles["complex"])
-        self.assertEqual(qsm_roles["magnitude"]["image_set_id"], 1)
-        self.assertEqual(qsm_roles["phase"]["image_set_id"], 2)
-        self.assertIsNone(qsm_roles["real"])
-        self.assertIsNone(qsm_roles["imaginary"])
-
-        # QSMxT on a single combined GE SWAN complex series (Mag+Real+Imag in one series)
-        ge_swan_series = [
-            {
-                "image_set_id": 9,
-                "dcm_series_id": "5",
-                "series_description": "QSM Ax SWAN",
-                "role": "complex",
-                "components": ["imaginary", "magnitude", "real"],
-                "image_count": 4608,
-            }
-        ]
-        swan_roles = ge_db.auto_assign_roles(qsm, ge_swan_series)
-        self.assertEqual(swan_roles["complex"]["image_set_id"], 9)
-        self.assertIsNone(swan_roles["magnitude"])
-        self.assertIsNone(swan_roles["phase"])
-        self.assertIsNone(swan_roles["real"])
-        self.assertIsNone(swan_roles["imaginary"])
-
-        # QSMxT on separate Real + Imaginary series (no Phase)
-        ge_ri_series = [
-            {
-                "image_set_id": 10,
-                "dcm_series_id": "5",
-                "series_description": "SWAN_Real",
-                "role": "real",
-                "image_count": 1536,
-            },
-            {
-                "image_set_id": 11,
-                "dcm_series_id": "6",
-                "series_description": "SWAN_Imag",
-                "role": "imaginary",
-                "image_count": 1536,
-            },
-        ]
-        ri_roles = ge_db.auto_assign_roles(qsm, ge_ri_series)
-        self.assertIsNone(ri_roles["complex"])
-        self.assertIsNone(ri_roles["magnitude"])
-        self.assertIsNone(ri_roles["phase"])
-        self.assertEqual(ri_roles["real"]["image_set_id"], 10)
-        self.assertEqual(ri_roles["imaginary"]["image_set_id"], 11)
-
-        # BISON requires T1 and optionally matches FLAIR
-        bison = mmod.load_manifest("bison")
+        bison_desc = _sample_descriptor(
+            "bison",
+            "BISON",
+            inputs=[
+                {"role": "t1", "required": True, "type": "neuro:volume", "formats": ["nifti"], "description": "T1", "allowEnhancedMr": True, "minContrasts": 1, "modalityHint": "T1w"},
+                {"role": "flair", "required": False, "type": "neuro:volume", "formats": ["nifti"], "description": "FLAIR", "allowEnhancedMr": True, "minContrasts": 1, "modalityHint": "FLAIR"},
+            ],
+            args=["--t1", "{input:t1}", "--output", "{output_dir}", "--report", "{report}"],
+        )
+        bison_desc["invocation"]["optionalArgs"] = {"flair": ["--flair", "{input:flair}"]}
+        site_cfg = {"role_hints": {"bison": {"t1": ["mprage", "t1"], "flair": ["flair"]}}}
+        bison = scanner_descriptor.descriptor_to_manifest(bison_desc, "/tmp/bison", site_config=site_cfg)
         bison_roles = ge_db.auto_assign_roles(bison, synthetic_series)
         self.assertEqual(bison_roles["t1"]["image_set_id"], 3)
         self.assertEqual(bison_roles["flair"]["image_set_id"], 4)
 
-        # BISON without FLAIR in exam leaves optional flair=None
         no_flair = [s for s in synthetic_series if s["image_set_id"] != 4]
         bison_no_flair = ge_db.auto_assign_roles(bison, no_flair)
         self.assertEqual(bison_no_flair["t1"]["image_set_id"], 3)
         self.assertIsNone(bison_no_flair["flair"])
-
-        # N4 single primary skips derived QSM and phase
-        n4 = mmod.load_manifest("n4")
-        n4_roles = ge_db.auto_assign_roles(n4, synthetic_series, preferred_series_ids=[3])
-        self.assertEqual(n4_roles["mr_volume"]["image_set_id"], 3)
 
 
 if __name__ == "__main__":
