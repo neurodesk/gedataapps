@@ -153,7 +153,7 @@ jobs:
             --verify-tag \
             --repo "$GITHUB_REPOSITORY" \
             --title "Neurodesk GE Data Apps $TAG" \
-            --notes "Building and verifying 15 offline linux-x64 bundles..."
+            --notes "Building and verifying offline linux-x64 bundles..."
 
   build-and-verify:
     needs: [resolve-target, verify-source, prepare-draft-release]
@@ -235,7 +235,7 @@ jobs:
           ref: ${{ needs.resolve-target.outputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Verify all 30 release assets on draft & publish GitHub Release
+      - name: Verify all release assets on draft & publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve-target.outputs.publish_tag }}
@@ -275,7 +275,9 @@ jobs:
           lines = [
               f"## Neurodesk GE SIGNAWorks Data Apps {tag}",
               "",
-              "Self-contained `linux-x64.tar.gz` bundles (plus `.sha256` checksums) for all **15 MRI processing applications** for GE SIGNAWorks (MR31.0 / Nuevo) workstations.",
+              f"Self-contained `linux-x64.tar.gz` bundles (plus `.sha256` checksums) for the **GE SIGNAWorks adapter** and **{len(rows) - 1} native scanner engines** (`qiba-msk`, `qsmxt`) on GE SIGNAWorks (MR31.0 / Nuevo) workstations.",
+              "",
+              "All declarative `neurodesk/webapps` MRI CLIs (22+ apps including `n4`, `synthseg`, `synthsr`, `totalsegmentator`, `brain-extraction`, `bison`, `lst-ai`, `ants`, `elastix`, `deface`, `vesselboost`, `spinalcordtoolbox`, and more) install directly without rebuilding via the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) (`run_ge_dataapp --install-archive ...` or `scripts/pack_site_kit.py`).",
               "",
               "### Installation on a GE Scanner / Workstation",
               "```bash",
@@ -306,7 +308,7 @@ jobs:
               "```",
               "After uninstalling, restart the GE scanner (or Nuevo Browser) for Data Apps menu changes to take effect.",
               "",
-              "### Included Bundles (15 Apps)",
+              f"### Included Bundles ({len(rows)} Bundles)",
               "",
               "| App ID | GE App Name | Description | Archive | Size |",
               "|---|---|---|---|---|",
@@ -316,7 +318,7 @@ jobs:
 
           with open("release-notes.md", "w", encoding="utf-8", newline="\n") as fh:
               fh.write("\n".join(lines) + "\n")
-          print(f"Verified all {len(rows) * 2} release assets (15 tarballs + 15 sha256 sidecars) on draft {tag}.")
+          print(f"Verified all {len(rows) * 2} release assets ({len(rows)} tarballs + {len(rows)} sha256 sidecars) on draft {tag}.")
           PY
 
           gh release edit "$TAG" \

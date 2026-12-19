@@ -38,7 +38,10 @@ min_contrasts = 3
 timing_source = "echo_time"
 
 [self_check]
-# CPU ONNX inference; `--self-check qiba-msk` automatically verifies the pinned SHA-256 of `dosma-goyal-sagittal-onnx`.
+# CPU ONNX inference; `--self-check qiba-msk` verifies the pinned SHA-256 of `dosma-goyal-sagittal-onnx`
+# and executes the bundled neurodesk/webapps `qiba-msk` binary.
+command = "qiba-msk"
+args = ["--version"]
 min_free_ram_mib = 4096
 
 [[options]]
@@ -102,3 +105,10 @@ file_sha256 = "d51f81e4caee67d5d02e17de13f74b6cabd9d1c435114cbd6169de57058e5517"
 archive_sha256 = "d51f81e4caee67d5d02e17de13f74b6cabd9d1c435114cbd6169de57058e5517"
 source_url = "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/a547faeb4550d41719842426f347bf77a8ee6fee/goyal_sagittal.onnx"
 license = "GPL-3.0-only (models/DOSMA.LICENSE)"
+
+[[assets]]
+id = "qiba-msk-cli"
+relative_path = "qiba-msk"
+archive_sha256 = "7d4c844908f318c85bc50dbe7775cc7ab3cff812d8e1a69efa948a202bed7020"
+source_url = "https://github.com/neurodesk/webapps/releases/download/qiba-msk-v0.1.20261218/qiba-msk-0.1.20261218-linux-x64.tar.gz"
+license = "Apache-2.0 (neurodesk/webapps exes/qiba-msk)"

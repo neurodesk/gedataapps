@@ -177,7 +177,10 @@ def main(argv=None):
             elif m["id"] == "qsmxt":
                 ready = manifest_mod.find_asset_path(m, "qsmxt", bundles_dir=args.bundles_dir) is not None
             elif m["id"] == "qiba-msk":
-                ready = manifest_mod.find_asset_path(m, "dosma-goyal-sagittal-onnx", bundles_dir=args.bundles_dir) is not None
+                ready = (
+                    manifest_mod.find_asset_path(m, "dosma-goyal-sagittal-onnx", bundles_dir=args.bundles_dir) is not None
+                    and manifest_mod.find_optional_asset_path(m, "qiba-msk-cli", bundles_dir=args.bundles_dir) is not None
+                )
             rows.append({
                 "id": m["id"],
                 "ge_name": m["ge"]["app_name"],
