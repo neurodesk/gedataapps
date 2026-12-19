@@ -180,6 +180,13 @@ def validate_scanner_descriptor(descriptor):
 
 _ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
+PINNED_SCANNER_CATALOG_KEY_ID = "neurodesk-scanner-2026"
+PINNED_SCANNER_CATALOG_PUBKEY_PEM = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEAyuJ7xAci6SFAdc9UrhAvrFPdopCxZ1F6VkkT9RD17dQ=\n"
+    "-----END PUBLIC KEY-----\n"
+)
+
 
 def _ed25519_raw_pubkey_from_pem(pem_text):
     lines = [ln.strip() for ln in pem_text.strip().splitlines() if ln.strip() and not ln.startswith("-----")]
@@ -537,16 +544,31 @@ def install_webapps_archive(
     expected_desc_sha = None
 
     if not allow_unverified:
-        if not catalog_path or not sig_path or not pubkey_pem:
+        if not catalog_path or not sig_path:
             raise ValueError(
-                "Refusing unverified archive install: supply --catalog, --catalog-sig, and --pubkey "
+                "Refusing unverified archive install: supply --catalog and --catalog-sig "
                 "(or pass --allow-unverified only for local development)"
             )
+        using_pinned_key = pubkey_pem is None
+        effective_pubkey = PINNED_SCANNER_CATALOG_PUBKEY_PEM if using_pinned_key else pubkey_pem
         with open(catalog_path, "r", encoding="utf-8") as fh:
             catalog_data = json.load(fh)
         with open(sig_path, "r", encoding="utf-8") as fh:
             sig_envelope = json.load(fh)
-        verify_catalog_signature(catalog_data, sig_envelope, pubkey_pem)
+        if using_pinned_key:
+            if catalog_data.get("keyId") != PINNED_SCANNER_CATALOG_KEY_ID:
+                raise ValueError(
+                    "Catalog keyId '{0}' does not match pinned keyId '{1}'".format(
+                        catalog_data.get("keyId"), PINNED_SCANNER_CATALOG_KEY_ID
+                    )
+                )
+            if sig_envelope.get("keyId") != PINNED_SCANNER_CATALOG_KEY_ID:
+                raise ValueError(
+                    "Signature keyId '{0}' does not match pinned keyId '{1}'".format(
+                        sig_envelope.get("keyId"), PINNED_SCANNER_CATALOG_KEY_ID
+                    )
+                )
+        verify_catalog_signature(catalog_data, sig_envelope, effective_pubkey)
         matched = None
         for entry in (catalog_data.get("apps") or {}).values():
             for arc in entry.get("archives", []):

@@ -33,7 +33,7 @@ def _install_site_kit_script():
 set -euo pipefail
 KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="/opt/gehc/mr_neurodesk_dataapps"
-TRUSTED_PUBKEY="${KIT_DIR}/catalog/scanner-catalog.pub.pem"
+TRUSTED_PUBKEY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,12 +64,16 @@ chmod 700 "${INSTALL_DIR}/logs"
 for archive in "${KIT_DIR}/archives/"*.tar.gz; do
   [ -f "${archive}" ] || continue
   echo "Installing webapps archive: $(basename "${archive}")"
+  pubkey_args=()
+  if [ -n "${TRUSTED_PUBKEY}" ]; then
+    pubkey_args=(--pubkey "${TRUSTED_PUBKEY}")
+  fi
   bash "${INSTALL_DIR}/run_ge_dataapp" \\
     --bundles-dir "${INSTALL_DIR}/bundles" \\
     --install-archive "${archive}" \\
     --catalog "${KIT_DIR}/catalog/scanner-catalog.json" \\
     --catalog-sig "${KIT_DIR}/catalog/scanner-catalog.json.sig" \\
-    --pubkey "${TRUSTED_PUBKEY}" \\
+    "${pubkey_args[@]}" \\
     --register
 done
 
@@ -98,7 +102,8 @@ def pack_site_kit(archives, catalog_path, sig_path, pubkey_path, out_path, dcm2n
 
         shutil.copy2(catalog_path, os.path.join(kit_root, "catalog", "scanner-catalog.json"))
         shutil.copy2(sig_path, os.path.join(kit_root, "catalog", "scanner-catalog.json.sig"))
-        shutil.copy2(pubkey_path, os.path.join(kit_root, "catalog", "scanner-catalog.pub.pem"))
+        if pubkey_path and os.path.isfile(pubkey_path):
+            shutil.copy2(pubkey_path, os.path.join(kit_root, "catalog", "scanner-catalog.pub.pem"))
 
         for arc in archives:
             shutil.copy2(arc, os.path.join(kit_root, "archives", os.path.basename(arc)))
@@ -131,7 +136,7 @@ def main():
     parser.add_argument("--archive", action="append", required=True, help="Untouched webapps linux-x64 .tar.gz archive (repeatable).")
     parser.add_argument("--catalog", required=True, help="Path to scanner-catalog.json.")
     parser.add_argument("--catalog-sig", required=True, help="Path to scanner-catalog.json.sig.")
-    parser.add_argument("--pubkey", required=True, help="Path to Ed25519 public key PEM.")
+    parser.add_argument("--pubkey", default=None, help="Optional reference Ed25519 public key PEM (installer defaults to pinned neurodesk-scanner-2026 key).")
     parser.add_argument("--dcm2niix", default=None, help="Optional pinned Linux dcm2niix binary.")
     parser.add_argument("--site-config", default=None, help="Optional site-config.json.")
     parser.add_argument("--out", required=True, help="Output .tar.gz path.")

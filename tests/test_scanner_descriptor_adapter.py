@@ -228,6 +228,48 @@ class TestScannerDescriptorAdapter(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_pinned_production_pubkey_decodes_and_rejects_untrusted_key(self):
+        raw = scanner_descriptor._ed25519_raw_pubkey_from_pem(
+            scanner_descriptor.PINNED_SCANNER_CATALOG_PUBKEY_PEM
+        )
+        self.assertEqual(
+            raw.hex(),
+            "cae27bc40722e9214075cf54ae102fac53dda290b167517a564913f510f5edd4",
+        )
+        self.assertEqual(scanner_descriptor.PINNED_SCANNER_CATALOG_KEY_ID, "neurodesk-scanner-2026")
+        script = pack_site_kit._install_site_kit_script()
+        self.assertIn('TRUSTED_PUBKEY=""', script)
+        self.assertNotIn('${KIT_DIR}/catalog/scanner-catalog.pub.pem', script)
+
+        tmp = tempfile.mkdtemp(prefix="ge_pinned_key_")
+        try:
+            arc = os.path.join(tmp, "demo.tar.gz")
+            _build_fake_webapps_archive(arc)
+            cat_path = os.path.join(tmp, "scanner-catalog.json")
+            sig_path = os.path.join(tmp, "scanner-catalog.json.sig")
+            with open(cat_path, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1, "keyId": "neurodesk-scanner-2026", "apps": {}}, fh)
+            with open(sig_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schemaVersion": 1,
+                        "algorithm": "ed25519",
+                        "keyId": "neurodesk-scanner-2026",
+                        "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
+                    },
+                    fh,
+                )
+            with self.assertRaises(Exception):
+                scanner_descriptor.install_webapps_archive(
+                    arc,
+                    os.path.join(tmp, "bundles"),
+                    catalog_path=cat_path,
+                    sig_path=sig_path,
+                    pubkey_pem=None,
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
