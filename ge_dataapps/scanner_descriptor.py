@@ -234,6 +234,18 @@ def verify_catalog_signature(catalog_data, sig_envelope, pubkey_pem):
     raise RuntimeError("Ed25519 verification requires PyNaCl ('nacl') or 'cryptography'")
 
 
+def _is_confined_manifest_path(rel):
+    """Return True if *rel* is a safe POSIX relative path (allows scoped npm @paths, refuses traversal/control chars)."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/") or "\\" in rel:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel):
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
 def verify_upstream_manifest(root_dir):
     """If an extracted webapps archive carries manifest.json, verify every recorded file SHA-256."""
     manifest_path = os.path.join(root_dir, "manifest.json")
@@ -241,14 +253,17 @@ def verify_upstream_manifest(root_dir):
         return None
     with open(manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
+    root_real = os.path.realpath(root_dir)
     files = manifest.get("files", [])
     for entry in files:
         rel = entry["path"]
-        if not _SAFE_REL_PATH.match(rel) or "\\" in rel:
+        if not _is_confined_manifest_path(rel):
             raise ValueError("Unsafe path in upstream manifest.json: {0!r}".format(rel))
         full = os.path.join(root_dir, *rel.split("/"))
-        if not os.path.isfile(full) or os.path.islink(full):
+        if os.path.islink(full) or not os.path.isfile(full):
             raise RuntimeError("Missing or symlinked file in upstream archive: {0}".format(rel))
+        if not os.path.realpath(full).startswith(root_real + os.sep):
+            raise ValueError("Path escapes archive root in upstream manifest.json: {0!r}".format(rel))
         if os.path.getsize(full) != int(entry["bytes"]):
             raise RuntimeError("Byte size mismatch in upstream archive for {0}".format(rel))
         actual = _sha256_file(full)

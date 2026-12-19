@@ -37,6 +37,10 @@ def _build_fake_webapps_archive(dest_tar, app_id="demo-app", include_symlink=Fal
             fh.write("Apache-2.0\n")
         with open(os.path.join(top, "NOTICE"), "w", encoding="utf-8") as fh:
             fh.write("Neurodesk\n")
+        scoped_dir = os.path.join(top, "app", "node_modules", "@brainchop", "core")
+        os.makedirs(scoped_dir, exist_ok=True)
+        with open(os.path.join(scoped_dir, "LICENSE"), "w", encoding="utf-8") as fh:
+            fh.write("MIT\n")
         descriptor = {
             "schemaVersion": 1,
             "app": app_id,
@@ -84,15 +88,18 @@ def _build_fake_webapps_archive(dest_tar, app_id="demo-app", include_symlink=Fal
             fh.write(json.dumps(descriptor, indent=2, sort_keys=True) + "\n")
 
         files = []
-        for fn in sorted(os.listdir(top)):
-            full = os.path.join(top, fn)
-            with open(full, "rb") as fh:
-                data = fh.read()
-            files.append({
-                "path": fn,
-                "bytes": len(data),
-                "sha256": ("0" * 64) if (bad_manifest and fn == app_id) else _sha256_bytes(data),
-            })
+        for root_walk, _, fnames in os.walk(top):
+            for fn in sorted(fnames):
+                full = os.path.join(root_walk, fn)
+                rel = os.path.relpath(full, top).replace("\\", "/")
+                with open(full, "rb") as fh:
+                    data = fh.read()
+                files.append({
+                    "path": rel,
+                    "bytes": len(data),
+                    "sha256": ("0" * 64) if (bad_manifest and rel == app_id) else _sha256_bytes(data),
+                })
+        files.sort(key=lambda e: e["path"])
         with open(os.path.join(top, "manifest.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({"schema": 1, "version": "0.1.20261218", "target": "linux-x64", "files": files}, indent=2) + "\n")
 
