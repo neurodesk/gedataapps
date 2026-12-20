@@ -29,6 +29,37 @@ def _strip_nifti_ext(filename):
     return os.path.splitext(filename)[0]
 
 
+def _load_report_artifacts(report_path, out_dir, app_id):
+    """Load CLI --report JSON artifacts (accepting 'artifacts' or 'outputs' fallback) confined to out_dir."""
+    if not os.path.isfile(report_path):
+        raise RuntimeError("'{0}' CLI did not write expected --report JSON at {1}".format(app_id, report_path))
+    with open(report_path, "r", encoding="utf-8") as fh:
+        rep = json.load(fh)
+    artifacts = rep.get("artifacts")
+    outputs = rep.get("outputs")
+    if isinstance(artifacts, list) and (len(artifacts) > 0 or not isinstance(outputs, list) or len(outputs) == 0):
+        entries = artifacts
+    elif isinstance(outputs, list):
+        entries = outputs
+    else:
+        raise RuntimeError(
+            "'{0}' CLI --report JSON at {1} missing 'artifacts' (or 'outputs') array".format(app_id, report_path)
+        )
+    real_out_dir = os.path.realpath(out_dir)
+    report_artifacts = {}
+    for art in entries:
+        if not isinstance(art, dict):
+            continue
+        role = art.get("role")
+        apath = art.get("path")
+        if role and apath and role not in report_artifacts:
+            resolved = os.path.realpath(apath if os.path.isabs(apath) else os.path.join(out_dir, apath))
+            if not (resolved == real_out_dir or resolved.startswith(real_out_dir + os.sep)):
+                raise RuntimeError("Artifact path for role '{0}' escapes output directory: {1}".format(role, apath))
+            report_artifacts[role] = resolved
+    return report_artifacts
+
+
 def _stage_and_convert_role(dcm2niix_bin, role_id, dicom_files, work_dir, allow_4d_dwi=False, log_cb=None):
     dcm_dir = os.path.join(work_dir, "dicoms", role_id)
     nii_dir = os.path.join(work_dir, "nifti", role_id)
@@ -387,20 +418,8 @@ def run(
 
         # Structured --report artifact lookup (eliminates filename heuristics; confines paths to out_dir)
         report_artifacts = {}
-        real_out_dir = os.path.realpath(out_dir)
         if descriptor is not None:
-            if not os.path.isfile(report_path):
-                raise RuntimeError("'{0}' CLI did not write expected --report JSON at {1}".format(app_id, report_path))
-            with open(report_path, "r", encoding="utf-8") as fh:
-                rep = json.load(fh)
-            for art in rep.get("artifacts", []):
-                role = art.get("role")
-                apath = art.get("path")
-                if role and apath and role not in report_artifacts:
-                    resolved = os.path.realpath(apath if os.path.isabs(apath) else os.path.join(out_dir, apath))
-                    if not (resolved == real_out_dir or resolved.startswith(real_out_dir + os.sep)):
-                        raise RuntimeError("Artifact path for role '{0}' escapes output directory: {1}".format(role, apath))
-                    report_artifacts[role] = resolved
+            report_artifacts = _load_report_artifacts(report_path, out_dir, app_id)
 
         outputs_spec = manifest.get("outputs", [])
         volume_jobs = []
