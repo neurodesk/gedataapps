@@ -308,6 +308,203 @@ class TestNiftiDicom(unittest.TestCase):
         finally:
             nifti_dicom.ndimage = saved_ndimage
 
+    def test_quantitative_map_dynamic_units_roundtrip_and_qsm_compat(self):
+        ref_dir = os.path.join(self.tmp, "ref_quant")
+        os.makedirs(ref_dir)
+        refs = _write_synthetic_dicom_stack(ref_dir, nx=8, ny=8, nz=3)
+        affine = np.diag([-1.0, -1.0, 2.0, 1.0])
+
+        # Positive physical map (mm, e.g. vessel diameter)
+        vol_mm = np.linspace(0.0, 4.5, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_mm = os.path.join(self.tmp, "diam.nii.gz")
+        _write_test_nifti_gz(nii_mm, vol_mm, affine, datatype=16)
+        out_mm = os.path.join(self.tmp, "out_mm")
+        res_mm = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_mm,
+            reference_dicom_files=refs,
+            dest_dir=out_mm,
+            series_number=601,
+            series_description="Vessel Diameter (mm)",
+            encoding="quantitative-map",
+            ucum_unit="mm",
+        )
+        ds_mm = pydicom.dcmread(res_mm["written_files"][1])
+        self.assertEqual(ds_mm.BitsStored, 16)
+        self.assertEqual(ds_mm.RescaleType, "mm")
+        self.assertEqual(int(ds_mm[(0x0028, 0x0120)].value), 0)
+        phys_mm = ds_mm.pixel_array.astype(np.float64) * float(ds_mm.RescaleSlope) + float(ds_mm.RescaleIntercept)
+        self.assertTrue(np.allclose(phys_mm, vol_mm[:, :, 1].T, atol=1e-3))
+
+        # Signed physical map (Hz fieldmap)
+        vol_hz = np.linspace(-125.0, 125.0, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_hz = os.path.join(self.tmp, "field.nii.gz")
+        _write_test_nifti_gz(nii_hz, vol_hz, affine, datatype=16)
+        out_hz = os.path.join(self.tmp, "out_hz")
+        res_hz = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_hz,
+            reference_dicom_files=refs,
+            dest_dir=out_hz,
+            series_number=602,
+            series_description="B0 Field (Hz)",
+            encoding="quantitative-map",
+            ucum_unit="Hz",
+        )
+        ds_hz = pydicom.dcmread(res_hz["written_files"][1])
+        self.assertEqual(ds_hz.RescaleType, "Hz")
+        phys_hz = ds_hz.pixel_array.astype(np.float64) * float(ds_hz.RescaleSlope) + float(ds_hz.RescaleIntercept)
+        self.assertTrue(np.allclose(phys_hz, vol_hz[:, :, 1].T, atol=2e-2))
+
+        # Tiny physical scale (MD in mm2/s: 0..0.003) preserves small window width
+        vol_md = np.linspace(0.0, 0.003, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_md = os.path.join(self.tmp, "md.nii.gz")
+        _write_test_nifti_gz(nii_md, vol_md, affine, datatype=16)
+        out_md = os.path.join(self.tmp, "out_md")
+        res_md = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_md,
+            reference_dicom_files=refs,
+            dest_dir=out_md,
+            series_number=603,
+            series_description="DTI MD",
+            encoding="quantitative-map",
+            ucum_unit="mm2/s",
+        )
+        ds_md = pydicom.dcmread(res_md["written_files"][0])
+        self.assertEqual(ds_md.RescaleType, "mm2/s")
+        self.assertLess(float(ds_md.WindowWidth), 0.01)
+        # H2: WindowWidth < 1 must set VOILUTFunction = LINEAR_EXACT
+        self.assertEqual(ds_md.VOILUTFunction, "LINEAR_EXACT")
+        # M8: dynamic quantitative-map emits UCUM RealWorldValueMappingSequence
+        self.assertIn("RealWorldValueMappingSequence", ds_md)
+        self.assertEqual(
+            ds_md.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0].CodeValue,
+            "mm2/s",
+        )
+
+        # H3: ppb input must NOT take the 1000x QSM ppm->ppb path; empty unit must be rejected
+        vol_ppb = np.linspace(-200.0, 200.0, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_ppb = os.path.join(self.tmp, "ppb.nii.gz")
+        _write_test_nifti_gz(nii_ppb, vol_ppb, affine, datatype=16)
+        res_ppb = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_ppb,
+            reference_dicom_files=refs,
+            dest_dir=os.path.join(self.tmp, "out_ppb"),
+            series_number=6035,
+            series_description="Susceptibility (ppb)",
+            encoding="quantitative-map",
+            ucum_unit="ppb",
+        )
+        ds_ppb = pydicom.dcmread(res_ppb["written_files"][1])
+        self.assertEqual(ds_ppb.BitsStored, 16)
+        self.assertEqual(ds_ppb.RescaleType, "ppb")
+        phys_ppb = ds_ppb.pixel_array.astype(np.float64) * float(ds_ppb.RescaleSlope) + float(ds_ppb.RescaleIntercept)
+        self.assertTrue(np.allclose(phys_ppb, vol_ppb[:, :, 1].T, atol=5e-2))
+
+        with self.assertRaises(ValueError):
+            nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_ppb,
+                reference_dicom_files=refs,
+                dest_dir=os.path.join(self.tmp, "out_empty_unit"),
+                series_number=6036,
+                series_description="No Unit",
+                encoding="quantitative-map",
+                ucum_unit="",
+            )
+
+        # H6: dwi-4d encoding must reject a 3D truncated volume
+        with self.assertRaises(RuntimeError):
+            nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_mm,
+                reference_dicom_files=refs,
+                dest_dir=os.path.join(self.tmp, "out_trunc_4d"),
+                series_number=6037,
+                series_description="Truncated DWI",
+                encoding="dwi-4d",
+            )
+
+        # Legacy QSM unit retains 12-bit PPB offset +2048
+        vol_qsm = np.linspace(-0.2, 0.2, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_qsm = os.path.join(self.tmp, "qsm.nii.gz")
+        _write_test_nifti_gz(nii_qsm, vol_qsm, affine, datatype=16)
+        out_qsm = os.path.join(self.tmp, "out_qsm")
+        res_qsm = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_qsm,
+            reference_dicom_files=refs,
+            dest_dir=out_qsm,
+            series_number=604,
+            series_description="QSM",
+            encoding="quantitative-map",
+            ucum_unit="10*-6",
+        )
+        ds_qsm = pydicom.dcmread(res_qsm["written_files"][0])
+        self.assertEqual(ds_qsm.BitsStored, 12)
+        self.assertEqual(ds_qsm.RescaleType, "PPB")
+        self.assertEqual(ds_qsm.RescaleIntercept, "-2048")
+
+        # All-zero quantitative map is still rejected when require_nonzero_voxels=True
+        vol_zero = np.zeros((8, 8, 3), dtype=np.float32)
+        nii_zero = os.path.join(self.tmp, "zero.nii.gz")
+        _write_test_nifti_gz(nii_zero, vol_zero, affine, datatype=16)
+        with self.assertRaises(RuntimeError):
+            nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_zero,
+                reference_dicom_files=refs,
+                dest_dir=os.path.join(self.tmp, "out_zero"),
+                series_number=605,
+                series_description="Zero Map",
+                encoding="quantitative-map",
+                ucum_unit="mm",
+                require_nonzero_voxels=True,
+            )
+
+    def test_3d_output_from_4d_reference_dicoms_deduplicates_slice_positions(self):
+        ref_dir = os.path.join(self.tmp, "ref_4d")
+        os.makedirs(ref_dir)
+        base_refs = _write_synthetic_dicom_stack(ref_dir, nx=8, ny=8, nz=3)
+        # Stamp diffusion and temporal tags on all 3 base slices + 2 extra volumes (9 slices total)
+        for src_path in base_refs:
+            ds = pydicom.dcmread(src_path)
+            ds.add_new((0x0018, 0x9087), "FD", 0.0)
+            ds.add_new((0x0018, 0x9075), "CS", "NONE")
+            ds.add_new((0x0020, 0x0100), "IS", 1)
+            ds.add_new((0x0020, 0x0105), "IS", 3)
+            ds.add_new((0x0020, 0x1002), "IS", 9)
+            ds.save_as(src_path, write_like_original=False)
+        all_refs = list(base_refs)
+        inst = 4
+        for vol_idx in (1, 2):
+            for z_idx, src_path in enumerate(base_refs):
+                ds = pydicom.dcmread(src_path)
+                ds.InstanceNumber = inst
+                ds.SOPInstanceUID = pydicom.uid.generate_uid()
+                ds.add_new((0x0018, 0x9087), "FD", 1000.0)
+                ds.add_new((0x0020, 0x0100), "IS", vol_idx + 1)
+                dst = os.path.join(ref_dir, "IM_{0:04d}.dcm".format(inst))
+                ds.save_as(dst, write_like_original=False)
+                all_refs.append(dst)
+                inst += 1
+
+        affine = np.diag([-1.0, -1.0, 2.0, 1.0])
+        vol_fa = np.linspace(0.05, 0.95, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_fa = os.path.join(self.tmp, "fa.nii.gz")
+        _write_test_nifti_gz(nii_fa, vol_fa, affine, datatype=16)
+
+        out_fa = os.path.join(self.tmp, "out_fa")
+        res = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_fa,
+            reference_dicom_files=all_refs,
+            dest_dir=out_fa,
+            series_number=610,
+            series_description="DTI FA",
+            encoding="quantitative-map",
+            ucum_unit="1",
+        )
+        self.assertEqual(len(res["written_files"]), 3)
+        # H1: stale DWI/temporal tags must be stripped from the derived 3D FA slices
+        ds0 = pydicom.dcmread(res["written_files"][0])
+        for tag in ((0x0018, 0x9087), (0x0018, 0x9075), (0x0020, 0x0100), (0x0020, 0x0105), (0x0020, 0x1002)):
+            self.assertNotIn(tag, ds0)
+        self.assertEqual(ds0.VOILUTFunction, "LINEAR_EXACT")
+
 
 if __name__ == "__main__":
     unittest.main()

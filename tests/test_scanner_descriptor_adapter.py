@@ -277,6 +277,70 @@ class TestScannerDescriptorAdapter(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_ap_pa_hints_and_default_worker_threads(self):
+        from ge_dataapps import ge_db
+
+        ap_inc, ap_exc = scanner_descriptor._default_modality_hints("_ap")
+        pa_inc, pa_exc = scanner_descriptor._default_modality_hints("_pa")
+        self.assertIn("ap", ap_inc)
+        self.assertIn("pa", ap_exc)
+        self.assertIn("pa", pa_inc)
+        self.assertIn("ap", pa_exc)
+
+        sdc_manifest = {
+            "inputs": {
+                "roles": [
+                    {"id": "image1", "required": True, "description_hints": ap_inc, "exclude_hints": ap_exc},
+                    {"id": "image2", "required": True, "description_hints": pa_inc, "exclude_hints": pa_exc},
+                ]
+            }
+        }
+        # H4: handles _PAT2, AP b0 / PA b0, and does NOT bind localizer or DTI_APT!
+        pat2_series = [
+            {"image_set_id": 1, "series_description": "3-Plane Loc", "role": "other"},
+            {"image_set_id": 2, "series_description": "ep2d_PA_PAT2", "role": "other"},
+            {"image_set_id": 3, "series_description": "ep2d_AP_PAT2", "role": "other"},
+        ]
+        assigned = ge_db.auto_assign_roles(sdc_manifest, pat2_series)
+        self.assertEqual(assigned["image1"]["image_set_id"], 3)
+        self.assertEqual(assigned["image2"]["image_set_id"], 2)
+
+        space_series = [
+            {"image_set_id": 10, "series_description": "3-Plane Loc", "role": "other"},
+            {"image_set_id": 11, "series_description": "AP b0", "role": "other"},
+            {"image_set_id": 12, "series_description": "PA b0", "role": "other"},
+        ]
+        assigned2 = ge_db.auto_assign_roles(sdc_manifest, space_series)
+        self.assertEqual(assigned2["image1"]["image_set_id"], 11)
+        self.assertEqual(assigned2["image2"]["image_set_id"], 12)
+
+        apt_series = [
+            {"image_set_id": 20, "series_description": "3-Plane Loc", "role": "other"},
+            {"image_set_id": 21, "series_description": "DTI_APT", "role": "other"},
+            {"image_set_id": 22, "series_description": "b0_PA", "role": "other"},
+        ]
+        assigned3 = ge_db.auto_assign_roles(sdc_manifest, apt_series)
+        self.assertIsNone(assigned3["image1"])
+        self.assertEqual(assigned3["image2"]["image_set_id"], 22)
+
+        saved = os.environ.get("GE_DATAAPPS_THREADS")
+        try:
+            os.environ.pop("GE_DATAAPPS_THREADS", None)
+            default_t = scanner_descriptor.default_worker_threads()
+            self.assertGreaterEqual(default_t, 1)
+            self.assertLessEqual(default_t, 8)
+            os.environ["GE_DATAAPPS_THREADS"] = "4"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), 4)
+            os.environ["GE_DATAAPPS_THREADS"] = "999"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), 64)
+            os.environ["GE_DATAAPPS_THREADS"] = "not-an-int"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), default_t)
+        finally:
+            if saved is None:
+                os.environ.pop("GE_DATAAPPS_THREADS", None)
+            else:
+                os.environ["GE_DATAAPPS_THREADS"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
