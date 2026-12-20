@@ -341,6 +341,48 @@ class TestScannerDescriptorAdapter(unittest.TestCase):
             else:
                 os.environ["GE_DATAAPPS_THREADS"] = saved
 
+    def test_load_report_artifacts_accepts_outputs_fallback_and_enforces_confinement(self):
+        from ge_dataapps.engines.webapp_nifti import _load_report_artifacts
+
+        tmp = tempfile.mkdtemp(prefix="ge_report_test_")
+        try:
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir)
+            fa_path = os.path.join(out_dir, "input_FA.nii.gz")
+            with open(fa_path, "wb") as fh:
+                fh.write(b"fake-nifti")
+            outside = os.path.join(tmp, "outside.nii.gz")
+            with open(outside, "wb") as fh:
+                fh.write(b"escape")
+
+            # Standard "artifacts" key works.
+            rep_art = os.path.join(tmp, "rep-artifacts.json")
+            with open(rep_art, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1, "artifacts": [{"role": "fa", "path": fa_path}]}, fh)
+            self.assertEqual(_load_report_artifacts(rep_art, out_dir, "dwi2trx"), {"fa": os.path.realpath(fa_path)})
+
+            # Alternate "outputs" key (noddi, dwi2trx, hmc, brain2print, browserqc, easy-mp2rage) works.
+            rep_out = os.path.join(tmp, "rep-outputs.json")
+            with open(rep_out, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1, "outputs": [{"role": "fa", "path": "input_FA.nii.gz"}]}, fh)
+            self.assertEqual(_load_report_artifacts(rep_out, out_dir, "dwi2trx"), {"fa": os.path.realpath(fa_path)})
+
+            # Confinement is still enforced for "outputs" entries.
+            rep_esc = os.path.join(tmp, "rep-escape.json")
+            with open(rep_esc, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1, "outputs": [{"role": "fa", "path": outside}]}, fh)
+            with self.assertRaisesRegex(RuntimeError, "escapes output directory"):
+                _load_report_artifacts(rep_esc, out_dir, "dwi2trx")
+
+            # Missing both keys fails clearly.
+            rep_missing = os.path.join(tmp, "rep-missing.json")
+            with open(rep_missing, "w", encoding="utf-8") as fh:
+                json.dump({"schemaVersion": 1}, fh)
+            with self.assertRaisesRegex(RuntimeError, "missing 'artifacts'"):
+                _load_report_artifacts(rep_missing, out_dir, "dwi2trx")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
