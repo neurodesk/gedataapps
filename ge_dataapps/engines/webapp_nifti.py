@@ -277,6 +277,7 @@ def run(
                 out_file=out_file,
                 report_path=report_path,
                 resolved_options=resolved_options,
+                threads=scanner_descriptor.default_worker_threads(),
             )
         else:
             if webapp["output"]["kind"] == "file":

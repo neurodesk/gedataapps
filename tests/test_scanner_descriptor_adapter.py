@@ -277,6 +277,40 @@ class TestScannerDescriptorAdapter(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_ap_pa_hints_and_default_worker_threads(self):
+        ap_inc, ap_exc = scanner_descriptor._default_modality_hints("_ap")
+        pa_inc, pa_exc = scanner_descriptor._default_modality_hints("_pa")
+        self.assertIn("_ap", ap_inc)
+        self.assertIn("_pa", ap_exc)
+        self.assertIn("_pa", pa_inc)
+        self.assertIn("_ap", pa_exc)
+
+        # Ensure AP/PA hints do not false-match T1 mapping or T2 SPACE
+        for desc in ("T1 mapping", "T2 SPACE", "3D MPRAGE"):
+            low = desc.lower()
+            self.assertFalse(any(h in low for h in ap_inc), msg=desc)
+            self.assertFalse(any(h in low for h in pa_inc), msg=desc)
+        self.assertTrue(any(h in "ep2d_ap" for h in ap_inc))
+        self.assertTrue(any(h in "sub-01_dir-pa_epi" for h in pa_inc))
+
+        saved = os.environ.get("GE_DATAAPPS_THREADS")
+        try:
+            os.environ.pop("GE_DATAAPPS_THREADS", None)
+            default_t = scanner_descriptor.default_worker_threads()
+            self.assertGreaterEqual(default_t, 1)
+            self.assertLessEqual(default_t, 8)
+            os.environ["GE_DATAAPPS_THREADS"] = "4"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), 4)
+            os.environ["GE_DATAAPPS_THREADS"] = "999"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), 64)
+            os.environ["GE_DATAAPPS_THREADS"] = "not-an-int"
+            self.assertEqual(scanner_descriptor.default_worker_threads(), default_t)
+        finally:
+            if saved is None:
+                os.environ.pop("GE_DATAAPPS_THREADS", None)
+            else:
+                os.environ["GE_DATAAPPS_THREADS"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()

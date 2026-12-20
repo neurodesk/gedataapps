@@ -322,12 +322,12 @@ def _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=1):
 
 def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=None):
     """Convert float64 2D slices into GE-friendly 12-bit/16-bit uint16 arrays + DICOM display metadata."""
-    stacked = np.stack(slices_f64, axis=0)
-    finite_mask = np.isfinite(stacked)
+    raw_stacked = np.stack(slices_f64, axis=0)
+    finite_mask = np.isfinite(raw_stacked)
     if not np.any(finite_mask):
-        stacked = np.zeros_like(stacked)
+        stacked = np.zeros_like(raw_stacked)
     else:
-        stacked = np.where(finite_mask, stacked, 0.0)
+        stacked = np.where(finite_mask, raw_stacked, 0.0)
 
     if encoding == "label-map":
         rounded = np.clip(np.rint(stacked), 0.0, 65535.0).astype(np.uint16)
@@ -371,18 +371,59 @@ def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=
                 "WindowWidth": "{0:.1f}".format(ww),
             }
             return [u16[i] for i in range(u16.shape[0])], meta
-        # Default quantitative-map (QSM ppm -> 12-bit ppb offset +2048)
-        u16 = np.clip(np.rint(stacked * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+        unit_norm = (ucum_unit or "").strip()
+        if unit_norm.lower() in ("", "10*-6", "ppm", "ppb"):
+            # Legacy QSM susceptibility map (ppm -> 12-bit ppb offset +2048)
+            u16 = np.clip(np.rint(stacked * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
+            meta = {
+                "BitsAllocated": 16,
+                "BitsStored": 12,
+                "HighBit": 11,
+                "PixelRepresentation": 0,
+                "RescaleSlope": "1",
+                "RescaleIntercept": "-2048",
+                "RescaleType": "PPB",
+                "WindowCenter": "0",
+                "WindowWidth": "300",
+            }
+            return [u16[i] for i in range(u16.shape[0])], meta
+        # General dynamic 16-bit quantitative map: reserve stored 0 for non-finite/padding,
+        # map finite physical [vmin, vmax] linearly onto 1..65535.
+        finite_vals = raw_stacked[finite_mask]
+        if finite_vals.size == 0:
+            u16 = np.zeros(raw_stacked.shape, dtype=np.uint16)
+            slope, inter = 1.0, 0.0
+            wc, ww = 0.0, 1.0
+        else:
+            vmin = float(finite_vals.min())
+            vmax = float(finite_vals.max())
+            if vmax <= vmin:
+                slope = max(abs(vmin) * 1e-9, 1.0)
+                inter = vmin - slope
+                u16 = np.where(finite_mask, 1, 0).astype(np.uint16)
+                wc = vmin
+                ww = max(abs(vmin) * 0.1, 1e-6)
+            else:
+                slope = (vmax - vmin) / 65534.0
+                inter = vmin - slope
+                scaled = np.rint((stacked - inter) / slope)
+                u16 = np.where(finite_mask, np.clip(scaled, 1.0, 65535.0), 0.0).astype(np.uint16)
+                nz = finite_vals[finite_vals != 0.0]
+                src = nz if nz.size > 0 else finite_vals
+                lo, hi = float(np.percentile(src, 2)), float(np.percentile(src, 98))
+                wc = (lo + hi) * 0.5
+                ww = max(hi - lo, (vmax - vmin) * 1e-3, 1e-6)
         meta = {
             "BitsAllocated": 16,
-            "BitsStored": 12,
-            "HighBit": 11,
+            "BitsStored": 16,
+            "HighBit": 15,
             "PixelRepresentation": 0,
-            "RescaleSlope": "1",
-            "RescaleIntercept": "-2048",
-            "RescaleType": "PPB",
-            "WindowCenter": "0",
-            "WindowWidth": "300",
+            "PixelPaddingValue": 0,
+            "RescaleSlope": "{0:.10g}".format(slope),
+            "RescaleIntercept": "{0:.10g}".format(inter),
+            "RescaleType": unit_norm,
+            "WindowCenter": "{0:.6g}".format(wc),
+            "WindowWidth": "{0:.6g}".format(ww),
         }
         return [u16[i] for i in range(u16.shape[0])], meta
 
@@ -461,6 +502,11 @@ def _finalize_dicom_slice(ds, pixel_u16, meta, series_uid, series_number, series
             if tag in ds:
                 del ds[tag]
 
+    if meta.get("PixelPaddingValue") is not None:
+        ds.add_new((0x0028, 0x0120), "US", int(meta["PixelPaddingValue"]))
+    elif (0x0028, 0x0120) in ds:
+        del ds[(0x0028, 0x0120)]
+
     ds.WindowCenter = str(meta["WindowCenter"])
     ds.WindowWidth = str(meta["WindowWidth"])
     ds.add_new((0x0028, 0x0106), "US", int(pixel_u16.min()))
@@ -514,6 +560,9 @@ def write_nifti_to_classic_dicoms(
         raise RuntimeError("No reference DICOM files provided.")
 
     order = 0 if encoding == "label-map" else 1
+
+    if data.ndim == 4 and data.shape[3] == 1:
+        data = data[:, :, :, 0]
 
     # 4D DWI handling
     if data.ndim == 4:
@@ -590,7 +639,11 @@ def write_nifti_to_classic_dicoms(
             aligned_geoms.append((iop_al, ipp_al, ps_al))
 
         u16_list, meta = _encode_pixels_and_window(aligned_slices, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
-        nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+        if encoding == "quantitative-map":
+            raw_arr = np.stack(aligned_slices, axis=0)
+            nz_count = int(np.count_nonzero(np.where(np.isfinite(raw_arr), raw_arr, 0.0)))
+        else:
+            nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
         if require_nonzero_voxels and nz_count == 0:
             raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
 
@@ -626,7 +679,23 @@ def write_nifti_to_classic_dicoms(
             "nifti_zooms": nii["zooms"],
         }
 
-    # Default 3D source-slices mode: resample physically onto each reference DICOM slice
+    # Default 3D source-slices mode: resample physically onto each unique spatial reference DICOM slice.
+    # If reference DICOMs come from a multi-volume 4D acquisition (e.g. DWI -> 3D FA/MD/ICVF map),
+    # deduplicate by physical ImagePositionPatient so we emit one spatial stack instead of duplicating
+    # the 3D map across every diffusion gradient volume.
+    unique_refs = []
+    seen_ipps = set()
+    for entry in ref_datasets:
+        ref_ds = entry[3]
+        ipp = getattr(ref_ds, "ImagePositionPatient", None)
+        if ipp is not None and len(ipp) == 3:
+            key = (round(float(ipp[0]), 2), round(float(ipp[1]), 2), round(float(ipp[2]), 2))
+            if key in seen_ipps:
+                continue
+            seen_ipps.add(key)
+        unique_refs.append(entry)
+    ref_datasets = unique_refs
+
     slices_f64 = []
     total_in = 0
     total_vox = 0
@@ -645,7 +714,11 @@ def write_nifti_to_classic_dicoms(
         )
 
     u16_list, meta = _encode_pixels_and_window(slices_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
-    nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+    if encoding == "quantitative-map":
+        raw_arr = np.stack(slices_f64, axis=0)
+        nz_count = int(np.count_nonzero(np.where(np.isfinite(raw_arr), raw_arr, 0.0)))
+    else:
+        nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
     if require_nonzero_voxels and nz_count == 0:
         raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
 

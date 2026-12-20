@@ -332,7 +332,30 @@ def _default_modality_hints(modality_hint):
         return ["t2", "fse", "tse", "cube"], ["flair", "t1", "t2*"]
     if key == "dwi":
         return ["dwi", "dti", "diff"], ["adc", "trace", "fa"]
+    if key in ("ap", "_ap"):
+        return (
+            ["_ap", " ap", "-ap", "dir-ap", "pe_ap"],
+            ["_pa", " pa", "-pa", "dir-pa", "pe_pa"],
+        )
+    if key in ("pa", "_pa"):
+        return (
+            ["_pa", " pa", "-pa", "dir-pa", "pe_pa"],
+            ["_ap", " ap", "-ap", "dir-ap", "pe_ap"],
+        )
     return ([modality_hint], []) if modality_hint else ([], [])
+
+
+def default_worker_threads():
+    """Return a bounded thread count for scanner CLIs, honoring GE_DATAAPPS_THREADS."""
+    raw = os.environ.get("GE_DATAAPPS_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return min(64, val)
+        except ValueError:
+            pass
+    return min(8, max(1, os.cpu_count() or 1))
 
 
 def find_installed_scanner_descriptors(bundles_dir):
