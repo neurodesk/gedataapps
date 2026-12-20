@@ -334,13 +334,13 @@ def _default_modality_hints(modality_hint):
         return ["dwi", "dti", "diff"], ["adc", "trace", "fa"]
     if key in ("ap", "_ap"):
         return (
-            ["_ap", " ap", "-ap", "dir-ap", "pe_ap"],
-            ["_pa", " pa", "-pa", "dir-pa", "pe_pa"],
+            ["ap", "dir-ap", "pe_ap"],
+            ["pa", "dir-pa", "pe_pa"],
         )
     if key in ("pa", "_pa"):
         return (
-            ["_pa", " pa", "-pa", "dir-pa", "pe_pa"],
-            ["_ap", " ap", "-ap", "dir-ap", "pe_ap"],
+            ["pa", "dir-pa", "pe_pa"],
+            ["ap", "dir-ap", "pe_ap"],
         )
     return ([modality_hint], []) if modality_hint else ([], [])
 

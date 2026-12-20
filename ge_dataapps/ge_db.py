@@ -489,11 +489,17 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
             assigned[rid] = qsm_map.get(rid)
         return assigned
 
+    def _hint_matches(text, hint):
+        if len(hint) <= 3:
+            return re.search(r"(?:^|[^a-z0-9])" + re.escape(hint) + r"(?:[^a-z0-9]|$)", text) is not None
+        return hint in text
+
     for role in roles:
         rid = role["id"]
         hints = [h.lower() for h in role.get("description_hints", [])]
         excludes = [e.lower() for e in role.get("exclude_hints", [])]
         required = bool(role.get("required", True))
+        strict_directional = bool(hints and excludes and len(roles) > 1)
 
         def _score(s):
             if s["image_set_id"] in used_ids:
@@ -503,19 +509,19 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
             # Exclude phase/real/imaginary images for structural/intensity apps unless explicitly requested
             if srole in ("phase", "real", "imaginary") and rid not in ("phase", "real", "imaginary"):
                 return -500
-            if any(ex in desc for ex in excludes):
+            if any(_hint_matches(desc, ex) for ex in excludes):
                 return -200
             score = 0
             if s["image_set_id"] in preferred:
                 score += 50
             if hints:
-                if any(h in desc or h == srole for h in hints):
+                if any(_hint_matches(desc, h) or h == srole for h in hints):
                     score += 100
-                elif not required:
-                    return -100  # Don't auto-bind optional role without a hint match
-            elif rid in ("t1", "t1w") and (srole == "t1w" or any(k in desc for k in ("t1", "mprage", "bravo", "fspgr"))):
+                elif not required or strict_directional:
+                    return -100  # Don't auto-bind optional or mutually-exclusive multi-series roles without a hint match
+            elif rid in ("t1", "t1w") and (srole == "t1w" or any(_hint_matches(desc, k) for k in ("t1", "mprage", "bravo", "fspgr"))):
                 score += 80
-            elif rid in ("flair", "dwi", "t2", "t2w") and (rid in desc or rid == srole):
+            elif rid in ("flair", "dwi", "t2", "t2w") and (_hint_matches(desc, rid) or rid == srole):
                 score += 80
             elif not required:
                 return -100  # Never auto-bind optional roles without an explicit hint or contrast match
@@ -525,8 +531,8 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
 
         ranked = sorted(pool, key=_score, reverse=True)
         best = ranked[0] if ranked and _score(ranked[0]) > -100 else None
-        if best is None and required:
-            # Fallback to first unused series in pool
+        if best is None and required and not strict_directional:
+            # Fallback to first unused series in pool for single-role / generic apps only
             best = next((s for s in pool if s["image_set_id"] not in used_ids), None)
         assigned[rid] = best
         if best is not None:
