@@ -374,7 +374,13 @@ def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=
         unit_norm = (ucum_unit or "").strip()
         if not unit_norm:
             raise ValueError("quantitative-map encoding without fixed_slope requires a non-empty ucum_unit")
-        if unit_norm.lower() in ("10*-6", "ppm", "[ppm]"):
+        finite_vals = raw_stacked[finite_mask]
+        if (
+            unit_norm.lower() == "10*-6"
+            and finite_vals.size > 0
+            and float(finite_vals.min()) >= -2.047
+            and float(finite_vals.max()) <= 2.047
+        ):
             # Legacy QSM susceptibility map (ppm -> 12-bit ppb offset +2048)
             u16 = np.clip(np.rint(stacked * 1000.0) + 2048.0, 0.0, 4095.0).astype(np.uint16)
             meta = {
@@ -391,7 +397,6 @@ def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=
             return [u16[i] for i in range(u16.shape[0])], meta
         # General dynamic 16-bit quantitative map: reserve stored 0 for non-finite/padding,
         # map finite physical [vmin, vmax] linearly onto 1..65535.
-        finite_vals = raw_stacked[finite_mask]
         if finite_vals.size == 0:
             u16 = np.zeros(raw_stacked.shape, dtype=np.uint16)
             slope, inter = 1.0, 0.0
