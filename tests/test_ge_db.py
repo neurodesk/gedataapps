@@ -236,6 +236,27 @@ class TestGeDb(unittest.TestCase):
         self.assertFalse(launch._is_gui_invocation(["--list-apps"]))
         self.assertFalse(launch._is_gui_invocation(["--exam=3", "--app", "qsmxt"]))
 
+    def test_auto_assign_roles_scopes_qsm_fastpath_to_qsmxt_only(self):
+        manifest = {
+            "id": "pc-flow",
+            "inputs": {
+                "roles": [
+                    {"id": "phase", "required": True, "description_hints": ["phase"], "exclude_hints": ["mag", "mask"]},
+                    {"id": "magnitude", "required": True, "description_hints": ["mag"], "exclude_hints": ["phase", "mask"]},
+                    {"id": "mask", "required": False, "description_hints": ["mask"], "exclude_hints": ["phase", "mag"]},
+                ]
+            },
+        }
+        series = [
+            {"image_set_id": "1", "series_description": "Ax Neck PC Flow Phase", "role": "phase"},
+            {"image_set_id": "2", "series_description": "Ax Neck PC Flow Mag", "role": "magnitude"},
+            {"image_set_id": "3", "series_description": "Ax Neck Carotid ROI Mask", "role": "magnitude"},
+        ]
+        assigned = ge_db.auto_assign_roles(manifest, series)
+        self.assertEqual(assigned["phase"]["image_set_id"], "1")
+        self.assertEqual(assigned["magnitude"]["image_set_id"], "2")
+        self.assertEqual(assigned["mask"]["image_set_id"], "3")
+
 
 if __name__ == "__main__":
     unittest.main()
