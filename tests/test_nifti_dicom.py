@@ -440,6 +440,30 @@ class TestNiftiDicom(unittest.TestCase):
         self.assertEqual(ds_qsm.RescaleType, "PPB")
         self.assertEqual(ds_qsm.RescaleIntercept, "-2048")
 
+        # Wide-range [ppm] B0 field map (e.g. CEST-MRI at 11.7T, -3.5..+4.1 ppm) uses full
+        # 16-bit dynamic quantitative encoding with UCUM RWVM and zero ±2.047 ppm clipping.
+        vol_b0 = np.linspace(-3.5, 4.1, 8 * 8 * 3, dtype=np.float32).reshape((8, 8, 3))
+        nii_b0 = os.path.join(self.tmp, "b0_ppm.nii.gz")
+        _write_test_nifti_gz(nii_b0, vol_b0, affine, datatype=16)
+        res_b0 = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_b0,
+            reference_dicom_files=refs,
+            dest_dir=os.path.join(self.tmp, "out_b0_ppm"),
+            series_number=6045,
+            series_description="CEST B0 Map (ppm)",
+            encoding="quantitative-map",
+            ucum_unit="[ppm]",
+        )
+        ds_b0 = pydicom.dcmread(res_b0["written_files"][1])
+        self.assertEqual(ds_b0.BitsStored, 16)
+        self.assertIn("RealWorldValueMappingSequence", ds_b0)
+        self.assertEqual(
+            ds_b0.RealWorldValueMappingSequence[0].MeasurementUnitsCodeSequence[0].CodeValue,
+            "[ppm]",
+        )
+        phys_b0 = ds_b0.pixel_array.astype(np.float64) * float(ds_b0.RescaleSlope) + float(ds_b0.RescaleIntercept)
+        self.assertTrue(np.allclose(phys_b0, vol_b0[:, :, 1].T, atol=1e-3))
+
         # All-zero quantitative map is still rejected when require_nonzero_voxels=True
         vol_zero = np.zeros((8, 8, 3), dtype=np.float32)
         nii_zero = os.path.join(self.tmp, "zero.nii.gz")
