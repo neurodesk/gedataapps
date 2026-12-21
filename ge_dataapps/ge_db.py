@@ -483,7 +483,7 @@ def auto_assign_roles(manifest, series_list, preferred_series_ids=None):
 
     # Special fast-path for QSMxT (supports Mag+Phase, Real+Imag, and combined GE SWAN/Complex series)
     role_ids = [r["id"] for r in roles]
-    if "magnitude" in role_ids and "phase" in role_ids:
+    if manifest.get("id") == "qsmxt" and "magnitude" in role_ids and "phase" in role_ids:
         qsm_map = auto_select_qsm_roles(series_list, preferred)
         for rid in role_ids:
             assigned[rid] = qsm_map.get(rid)
