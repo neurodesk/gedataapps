@@ -1,28 +1,33 @@
 # Neurodesk GE SIGNAWorks Data Apps
 
-A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps suite providing **15 MRI processing applications** directly on GE scanners and SIGNAWorks workstations.
+A native **GE SIGNAWorks (MR31.0 / Nuevo)** Data Apps adapter and offline suite supporting **63 MRI processing applications** (**61** drop-in `neurodesk/webapps` Linux x64 CLI archives + **2** built-in bundles `qsmxt` and `qiba-msk`, plus the built-in `probe` diagnostic) directly on GE scanners and SIGNAWorks workstations (`v0.3.3`).
 
 Every app reads DICOM series strictly **read-only** from the GE Image Database (preferring GE's `pathExtract <Ex#> <Se#>` utility and copying inputs into an isolated `/tmp` workspace — never modifying or symlinking into `/export/home1/sdc_image_pool`), runs self-contained local Linux x64 processing (CPU WASM / ONNX Runtime / native CLI — no Docker or GPU required), and sends Classic MR DICOM results back into the same Exam via GE's `/export/home1/sdc_image_pool/import/*.sdcopen` hot-folder (`ImageImporter`, with automatic fallback to `dbExpressInstall`; override via `GE_DATAAPPS_IMPORT_MODE=auto|sdcopen|dbexpress`).
 
-## Included Applications (15 Apps)
+## Supported Applications (63 MRI Apps + Probe)
+
+### Built-in Scanner Bundles
 
 | App ID | GE App Name | Engine / Runtime | Inputs | Outputs | Description |
 |---|---|---|---|---|---|
-| `bison` | **BISON** | `webapp` (ONNX + WASM) | T1w (+ optional FLAIR) | Tissue Labels, Brain Mask, QC Summary | Brain tissue & WMH segmentation (T1w 8-class / T1w+FLAIR 9-class) |
-| `brain-extraction` | **BrainExtraction** | `webapp` (ONNX / WASM) | Any 3D MR | Brain Volume, Brain Mask | Skull stripping (`synthstrip`, `bet`, `mindgrab`) |
-| `brainchop` | **Brainchop** | `webapp` (WASM) | Any 3D T1w MR | Brainchop Parcellation | Brain tissue & 104-region parcellation |
-| `degibbs` | **Degibbs** | `webapp` (WASM) | Any 3D MR | Gibbs-Corrected Volume | Gibbs ringing removal (MRtrix3 `mrdegibbs` WASM) |
-| `dwidenoise` | **DWIDenoise** | `webapp` (WASM) | 4D DWI | Denoised 4D DWI | 4D diffusion MRI denoising (DIPY Patch2Self WASM) |
-| `flames` | **FLAMeS** | `webapp` (ONNX) | 3D FLAIR | Lesion Mask | White-matter lesion segmentation from FLAIR |
-| `musclemap` | **MuscleMap** | `webapp` (ONNX) | Body / Limb MR | Muscle Labels | Whole-body & regional MRI muscle segmentation |
-| `n4` | **N4** | `webapp` (WASM) | Any 3D MR | Bias-Corrected Volume | N4ITK MRI bias field inhomogeneity correction (WASM) |
-| `probe` | **Neurodesk Probe** | `probe` (Pure Python) | Exam / Series | De-identified JSON report | GE DICOM header, geometry, and private-tag inspector |
-| `qiba-msk` | **QIBA MSK** | `qiba-msk` (DOSMA ONNX) | DESS + MAPSS T1rho (+ T2) | Cartilage Labels, T1rho/T2 Maps, QC Report | Knee cartilage segmentation & MAPSS T1rho/T2 relaxometry |
-| `qsmxt` | **QSMxT** | `qsmxt` (Native CLI) | Magnitude + Phase or Real + Imaginary GRE / GE SWAN | QSM (ppb), SWI / minIP, T2* (ms), R2* (Hz) | Quantitative Susceptibility Mapping (`rts`, `ilsqr`, `tv`, `tkd`, `star`, `medi`, `tgv`), CLEAR-SWI & ARLO T2*/R2* |
-| `synthseg` | **SynthSeg** | `webapp` (ONNX) | Any 3D Brain MR | SynthSeg Labels | Whole-brain MRI segmentation (SynthSeg 2.0) |
-| `synthsr` | **SynthSR** | `webapp` (ONNX) | Any Brain MR | 1mm Isotropic T1w (`nifti-grid`) | 1 mm isotropic synthetic T1w super-resolution |
-| `totalsegmentator` | **TotalSegmentator** | `webapp` (ONNX) | Body / Brain MR | MR Structures Labels | Whole-body & abdominal MRI segmentation |
-| `tumour-report` | **TumourReport** | `webapp` (ONNX) | Brain MR | Tumour Mask, Brain Mask, QC Summary | Neuro-oncology tumour & brain segmentation + QC report |
+| `probe` | **Neurodesk Probe** | `probe` (Pure Python) | Exam / Series | De-identified JSON report | GE DICOM header, geometry, and private-tag inspector (included in the adapter) |
+| `qiba-msk` | **QIBA MSK** | `qiba-msk` (DOSMA ONNX) | DESS + MAPSS T1rho (+ T2) | Cartilage Labels, T1rho/T2 Maps, QC Report | Knee cartilage segmentation & MAPSS T1rho/T2 relaxometry (`neurodesk-gedataapps-qiba-msk-v0.3.3-linux-x64.tar.gz`) |
+| `qsmxt` | **QSMxT** | `qsmxt` (Native CLI) | Magnitude + Phase or Real + Imaginary GRE / GE SWAN | QSM (ppb), SWI / minIP, T2* (ms), R2* (Hz) | Quantitative Susceptibility Mapping (`rts`, `ilsqr`, `tv`, `tkd`, `star`, `medi`, `tgv`), CLEAR-SWI & ARLO T2*/R2* (`neurodesk-gedataapps-qsmxt-v0.3.3-linux-x64.tar.gz`) |
+
+### Verified Drop-in `neurodesk/webapps` CLI Archives (61 MRI Apps)
+
+Install any untouched Linux x64 CLI archive from [`neurodesk/webapps`](https://github.com/neurodesk/webapps/releases) verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release:
+
+| Domain | Drop-in `neurodesk/webapps` App IDs |
+|---|---|
+| **Structural & Pre-processing (10)** | `ants-denoise`, `brain-extraction`, `brain2print`, `deface`, `degibbs`, `easy-mp2rage`, `hmc`, `n4`, `niimath`, `synthsr` |
+| **Segmentation & Atlases (8)** | `bison`, `brainchop`, `hippunfold`, `laynii`, `synthseg`, `topofit`, `vesselboost`, `vesselcharter` |
+| **Neuro-oncology, Lesions & Stroke (8)** | `aria-report`, `aurora`, `calmar`, `gliomoda`, `lst-ai`, `openads`, `tumour-report`, `white-matter-lesions` |
+| **Diffusion & Tractography (6)** | `dwi2trx`, `dwicorrect`, `dwidenoise`, `ivim-dki`, `noddi`, `sdc` |
+| **Quantitative Relaxometry & Field Mapping (9)** | `b1-b0-mapping`, `cartilage-t1rho`, `cest-mri`, `dixon-fat`, `mt-mri`, `myelin-water`, `r2star-iron`, `t1-mapping`, `t2-mapping` |
+| **Perfusion, Flow & Cardiac (6)** | `asl-perfusion`, `cardiac-cine`, `carotid-flow`, `dce-mri`, `dsc-mri`, `pc-flow` |
+| **MSK, Spine, Body & Preclinical (6)** | `brainchomp`, `limbstack`, `musclemap`, `seedseg`, `spinalcordtoolbox`, `totalsegmentator` |
+| **Registration & Quality Control (8)** | `ants`, `brainqcnet`, `browserqc`, `edgereg`, `elastix`, `fireants`, `greedy`, `syncro` |
 
 ## Architecture: App-Agnostic GE SIGNAWorks Adapter
 
@@ -73,21 +78,29 @@ GE Nuevo Browser (Data Apps -> "Neurodesk Apps" or individual app)
 
 ## Installation on GE SIGNAWorks (MR31.0 / SignaWorksSDK VM)
 
-### Option A: Self-Contained Bundle Installation (Recommended)
+### Option A: Adapter + Drop-in Archive Installation (Recommended)
 
-Download the per-app `neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz` and `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases) (each archive includes the Python 3.6+ runtime, manifest, `dcm2niix`, verified Linux x64 binaries/ONNX/WASM weights, `install.sh`, and `uninstall.sh`):
+Download `neurodesk-gedataapps-adapter-v0.3.3-linux-x64.tar.gz` (plus any built-in bundle such as `neurodesk-gedataapps-qsmxt-v0.3.3-linux-x64.tar.gz` or `neurodesk-gedataapps-qiba-msk-v0.3.3-linux-x64.tar.gz`) and its `.sha256` from [GitHub Releases](https://github.com/neurodesk/gedataapps/releases/tag/v0.3.3):
 
 ```bash
 # 1. Verify archive integrity
-sha256sum -c neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz.sha256
+sha256sum -c neurodesk-gedataapps-adapter-v0.3.3-linux-x64.tar.gz.sha256
 
-# 2. Extract and run the installer (as root)
-tar -xzf neurodesk-gedataapps-<app>-v0.1.6-linux-x64.tar.gz
-cd neurodesk-gedataapps-<app>-v0.1.6-linux-x64
+# 2. Extract and install the adapter (as root)
+tar -xzf neurodesk-gedataapps-adapter-v0.3.3-linux-x64.tar.gz
+cd neurodesk-gedataapps-adapter-v0.3.3-linux-x64
 sudo ./install.sh
+
+# 3. Drop in any verified neurodesk/webapps Linux x64 CLI archive offline
+/opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp \
+  --install-archive n4-0.8.20261219-linux-x64.tar.gz \
+  --catalog scanner-catalog.json \
+  --catalog-sig scanner-catalog.json.sig \
+  --pubkey neurodesk-scanner.pub.pem \
+  --register
 ```
 
-Installing multiple per-app bundles on the same GE host safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs a `--self-check`.
+Installing the adapter alongside any number of drop-in archives or built-in bundles safely merges each app into `/opt/gehc/mr_neurodesk_dataapps`, registers **Neurodesk Apps** plus each installed app in GE Nuevo Browser, and runs a `--self-check`.
 
 > **Platform notes (MR30.1 / MR31.0):**
 > - Derived series numbers default to base `500` (configurable via `GE_DATAAPPS_SERIES_BASE`).
@@ -134,13 +147,13 @@ Note that a full uninstall deletes `<install-dir>/logs` by default unless `--kee
 
 ### From the GE Browser (GUI)
 1. Select an Exam or Series in the GE Patient Browser.
-2. Open **Data Apps** and launch **Neurodesk Apps** (for the 15-app suite picker) or any individually registered app (e.g. **QSMxT**, **N4 Bias Correction**, **Brain Extraction**).
-3. Confirm the auto-matched input series and options (click **Install Bundle** if a bundle has not yet been downloaded), then click **Run & Import Result to GE Database**.
+2. Open **Data Apps** and launch **Neurodesk Apps** (for the installed suite picker) or any individually registered app (e.g. **QSMxT**, **N4**, **Brain extraction**).
+3. Confirm the auto-matched input series and options, then click **Run & Import Result to GE Database**.
 4. Refresh/view the Exam in the GE Browser to inspect the derived series natively in the GE Viewer.
 
 ### From the Command Line (Headless)
 ```bash
-# List all 15 apps and bundle installation status
+# List installed apps and bundle status
 /opt/gehc/mr_neurodesk_dataapps/run_ge_dataapp --list-apps
 
 # Download & SHA-256 verify one or more Linux x64 app bundles (or "all")
