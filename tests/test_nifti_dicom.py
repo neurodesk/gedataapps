@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -528,6 +529,99 @@ class TestNiftiDicom(unittest.TestCase):
         for tag in ((0x0018, 0x9087), (0x0018, 0x9075), (0x0020, 0x0100), (0x0020, 0x0105), (0x0020, 0x1002)):
             self.assertNotIn(tag, ds0)
         self.assertEqual(ds0.VOILUTFunction, "LINEAR_EXACT")
+
+    def test_read_nifti_header_matches_read_nifti_without_reading_voxel_payload(self):
+        affine = np.array([
+            [-1.2, 0.0, 0.0, 12.5],
+            [0.0, -0.8, 0.0, -4.0],
+            [0.0, 0.0, 2.5, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        vol = np.linspace(1.0, 50.0, 8 * 10 * 4 * 2, dtype=np.float32).reshape((8, 10, 4, 2))
+        nii_gz = os.path.join(self.tmp, "vol4d.nii.gz")
+        _write_test_nifti_gz(nii_gz, vol, affine, datatype=16)
+
+        hdr = nifti_dicom.read_nifti_header(nii_gz)
+        full = nifti_dicom.read_nifti(nii_gz)
+        self.assertEqual(full["data"].dtype, np.float64)
+        self.assertEqual(hdr["shape"], full["shape"])
+        self.assertTrue(np.allclose(hdr["affine"], full["affine"]))
+        self.assertTrue(np.allclose(hdr["zooms"], full["zooms"]))
+
+        # Verify read_nifti_header only reads 348 bytes (succeeds even with header-only file)
+        hdr_only = os.path.join(self.tmp, "hdr_only.nii.gz")
+        with gzip.open(nii_gz, "rb") as src, gzip.open(hdr_only, "wb") as dst:
+            dst.write(src.read(348))
+        hdr2 = nifti_dicom.read_nifti_header(hdr_only)
+        self.assertEqual(hdr2["shape"], (8, 10, 4, 2))
+        self.assertTrue(np.allclose(hdr2["affine"], affine))
+        with self.assertRaises(ValueError):
+            nifti_dicom.read_nifti(hdr_only)
+
+    def test_stop_before_pixels_dicom_writing_parity(self):
+        ref_dir = os.path.join(self.tmp, "ref_parity")
+        os.makedirs(ref_dir)
+        refs = _write_synthetic_dicom_stack(ref_dir, nx=12, ny=10, nz=4)
+
+        affine = np.array([
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        vol = np.linspace(10.0, 1200.0, 12 * 10 * 4, dtype=np.float32).reshape((12, 10, 4))
+        nii_path = os.path.join(self.tmp, "parity.nii.gz")
+        _write_test_nifti_gz(nii_path, vol, affine, datatype=16)
+
+        orig_dcmread = pydicom.dcmread
+        seen_stop_flags = []
+
+        def _spy_dcmread(fp, *args, **kwargs):
+            seen_stop_flags.append(bool(kwargs.get("stop_before_pixels", False)))
+            return orig_dcmread(fp, *args, **kwargs)
+
+        out_fast = os.path.join(self.tmp, "out_fast")
+        with mock.patch.object(nifti_dicom.pydicom, "dcmread", side_effect=_spy_dcmread):
+            res_fast = nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_path,
+                reference_dicom_files=refs,
+                dest_dir=out_fast,
+                series_number=701,
+                series_description="Parity Fast",
+                encoding="intensity-image",
+            )
+        self.assertEqual(seen_stop_flags, [True] * len(refs))
+
+        # Compare against reading full DICOMs (stop_before_pixels=False)
+        def _full_dcmread(fp, *args, **kwargs):
+            kwargs = dict(kwargs)
+            kwargs["stop_before_pixels"] = False
+            return orig_dcmread(fp, *args, **kwargs)
+
+        out_full = os.path.join(self.tmp, "out_full")
+        with mock.patch.object(nifti_dicom.pydicom, "dcmread", side_effect=_full_dcmread):
+            res_full = nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_path,
+                reference_dicom_files=refs,
+                dest_dir=out_full,
+                series_number=701,
+                series_description="Parity Fast",
+                encoding="intensity-image",
+            )
+
+        self.assertEqual(len(res_fast["written_files"]), len(res_full["written_files"]))
+        for p_fast, p_full in zip(res_fast["written_files"], res_full["written_files"]):
+            ds_fast = orig_dcmread(p_fast)
+            ds_full = orig_dcmread(p_full)
+            self.assertEqual(ds_fast["PixelData"].VR, "OW")
+            self.assertTrue(np.array_equal(ds_fast.pixel_array, ds_full.pixel_array))
+            fast_tags = set(ds_fast.keys())
+            full_tags = set(ds_full.keys())
+            self.assertEqual(fast_tags, full_tags)
+            for tag in fast_tags:
+                if tag in ((0x0008, 0x0018), (0x0020, 0x000E), (0x7FE0, 0x0010)):
+                    continue
+                self.assertEqual(ds_fast[tag].value, ds_full[tag].value, msg="Mismatch on tag {0}".format(tag))
 
 
 if __name__ == "__main__":

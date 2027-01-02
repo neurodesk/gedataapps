@@ -197,7 +197,13 @@ def _detect_series_components(sample_paths):
     return sorted(parts)
 
 
-def _classify_series_role(image_type, series_desc, sample_dicom_path=None, sample_dicom_paths=None):
+def _classify_series_role(
+    image_type,
+    series_desc,
+    sample_dicom_path=None,
+    sample_dicom_paths=None,
+    components=None,
+):
     """Classify a series for quick UI display ('magnitude', 'phase', 'real', 'imaginary', 'complex', 'derived', 'mr', etc.)."""
     desc_l = (series_desc or "").lower()
     it_tokens = [t.strip().upper() for t in (image_type or "").replace("/", "\\").split("\\") if t.strip()]
@@ -219,8 +225,9 @@ def _classify_series_role(image_type, series_desc, sample_dicom_path=None, sampl
             return "qsm"
         return "derived"
 
-    paths = list(sample_dicom_paths) if sample_dicom_paths else ([sample_dicom_path] if sample_dicom_path else [])
-    components = _detect_series_components(paths)
+    if components is None:
+        paths = list(sample_dicom_paths) if sample_dicom_paths else ([sample_dicom_path] if sample_dicom_path else [])
+        components = _detect_series_components(paths)
     if components:
         comp_set = set(components)
         if ("real" in comp_set and "imaginary" in comp_set) or ("magnitude" in comp_set and "phase" in comp_set):
@@ -307,7 +314,7 @@ def list_series(exam_id):
         item["role"] = _classify_series_role(
             item["image_type"],
             item["series_description"],
-            sample_dicom_paths=sample_paths,
+            components=components,
         )
         series_list.append(item)
     return series_list

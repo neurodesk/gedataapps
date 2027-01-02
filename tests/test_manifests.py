@@ -2,11 +2,16 @@
 # -*- coding: utf-8 -*-
 """Unit tests for GE Data App adapter manifests, built-in probe, and drop-in scanner.json discovery."""
 
+import io
 import json
 import os
+import shutil
+import stat
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -126,6 +131,106 @@ class TestManifests(unittest.TestCase):
         bison_no_flair = ge_db.auto_assign_roles(bison, no_flair)
         self.assertEqual(bison_no_flair["t1"]["image_set_id"], 3)
         self.assertIsNone(bison_no_flair["flair"])
+
+    def test_safe_extract_tar_gz_valid_and_rejects_unsafe_members(self):
+        tmp = tempfile.mkdtemp(prefix="test_safe_tar_")
+        try:
+            good_tar = os.path.join(tmp, "good.tar.gz")
+            with tarfile.open(good_tar, "w:gz") as tf:
+                payload = b"#!/bin/sh\necho ok\n"
+                ti = tarfile.TarInfo("app/bin/tool")
+                ti.size = len(payload)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(payload))
+            good_dst = os.path.join(tmp, "out_good")
+            os.makedirs(good_dst)
+            mmod._safe_extract_tar_gz(good_tar, good_dst)
+            out_file = os.path.join(good_dst, "app", "bin", "tool")
+            self.assertTrue(os.path.isfile(out_file))
+            with open(out_file, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertTrue(os.stat(out_file).st_mode & 0o111)
+
+            def _make_bad_tar(name, extra_member):
+                p = os.path.join(tmp, name)
+                with tarfile.open(p, "w:gz") as tf:
+                    ok_bytes = b"safe"
+                    ok = tarfile.TarInfo("safe.txt")
+                    ok.size = len(ok_bytes)
+                    tf.addfile(ok, io.BytesIO(ok_bytes))
+                    if extra_member.isfile():
+                        tf.addfile(extra_member, io.BytesIO(b"bad"))
+                    else:
+                        tf.addfile(extra_member)
+                return p
+
+            bad_cases = []
+            m_trav = tarfile.TarInfo("../escape.txt")
+            m_trav.size = 3
+            bad_cases.append(("trav.tar.gz", m_trav))
+
+            m_abs = tarfile.TarInfo("/tmp/abs_escape.txt")
+            m_abs.size = 3
+            bad_cases.append(("abs.tar.gz", m_abs))
+
+            m_sym = tarfile.TarInfo("app/link")
+            m_sym.type = tarfile.SYMTYPE
+            m_sym.linkname = "/etc/passwd"
+            bad_cases.append(("sym.tar.gz", m_sym))
+
+            m_lnk = tarfile.TarInfo("app/hardlink")
+            m_lnk.type = tarfile.LNKTYPE
+            m_lnk.linkname = "safe.txt"
+            bad_cases.append(("lnk.tar.gz", m_lnk))
+
+            for idx, (fname, member) in enumerate(bad_cases):
+                arc = _make_bad_tar(fname, member)
+                dst = os.path.join(tmp, "bad_{0}".format(idx))
+                os.makedirs(dst)
+                with self.assertRaises(ValueError, msg=fname):
+                    mmod._safe_extract_tar_gz(arc, dst)
+                # Pre-flight validation leaves destination untouched
+                self.assertEqual(os.listdir(dst), [], msg=fname)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_safe_extract_zip_valid_and_rejects_unsafe_members(self):
+        tmp = tempfile.mkdtemp(prefix="test_safe_zip_")
+        try:
+            good_zip = os.path.join(tmp, "good.zip")
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zi = zipfile.ZipInfo("pkg/dcm2niix")
+                zi.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(zi, b"ELF_STUB")
+            good_dst = os.path.join(tmp, "out_good")
+            os.makedirs(good_dst)
+            mmod._safe_extract_zip(good_zip, good_dst)
+            out_bin = os.path.join(good_dst, "pkg", "dcm2niix")
+            self.assertTrue(os.path.isfile(out_bin))
+            with open(out_bin, "rb") as fh:
+                self.assertEqual(fh.read(), b"ELF_STUB")
+            self.assertTrue(os.stat(out_bin).st_mode & 0o111)
+
+            bad_specs = [
+                ("trav.zip", "../escape.txt", (stat.S_IFREG | 0o644) << 16),
+                ("nested_trav.zip", "a/b/../../../escape.txt", (stat.S_IFREG | 0o644) << 16),
+                ("abs.zip", "/tmp/abs.txt", (stat.S_IFREG | 0o644) << 16),
+                ("symlink.zip", "pkg/evil_link", (stat.S_IFLNK | 0o777) << 16),
+            ]
+            for idx, (fname, member_name, ext_attr) in enumerate(bad_specs):
+                zpath = os.path.join(tmp, fname)
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("safe.txt", b"ok")
+                    zi = zipfile.ZipInfo(member_name)
+                    zi.external_attr = ext_attr
+                    zf.writestr(zi, b"/etc/passwd")
+                dst = os.path.join(tmp, "bad_{0}".format(idx))
+                os.makedirs(dst)
+                with self.assertRaises(ValueError, msg=fname):
+                    mmod._safe_extract_zip(zpath, dst)
+                self.assertEqual(os.listdir(dst), [], msg=fname)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

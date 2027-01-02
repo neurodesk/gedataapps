@@ -13,18 +13,131 @@ Keeps strictly GE-specific DICOM I/O in `gedataapps`:
      imports them into GE `dbexpress`.
 """
 
+from collections import deque
 import json
 import os
+import queue
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 import numpy as np
 import pydicom
 
 from .. import ge_db, manifest as manifest_mod, nifti_dicom
+from .webapp_nifti import _load_report_artifacts
+
+
+def _kill_proc_group(proc):
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _run_qiba_cli(cmd, timeout_secs=1800.0, cancel_event=None, log_cb=None):
+    """Run qiba-msk CLI while continuously draining stdout/stderr to avoid pipe deadlocks."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        start_new_session=True,
+    )
+    line_q = queue.Queue()
+
+    def _reader():
+        try:
+            if proc.stdout is not None:
+                for raw_line in iter(proc.stdout.readline, ""):
+                    line_q.put(raw_line)
+        finally:
+            line_q.put(None)
+
+    reader_thread = threading.Thread(target=_reader)
+    reader_thread.daemon = True
+    reader_thread.start()
+
+    tail_lines = deque(maxlen=500)
+    deadline = time.time() + float(timeout_secs)
+    timed_out = False
+    cancelled = False
+
+    def _emit_line(raw_line):
+        ln = raw_line.rstrip("\r\n")
+        if ln:
+            tail_lines.append(ln)
+            if log_cb:
+                log_cb("  [qiba-msk] " + ln)
+
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _kill_proc_group(proc)
+                break
+            if time.time() >= deadline:
+                timed_out = True
+                _kill_proc_group(proc)
+                break
+            try:
+                raw_line = line_q.get(timeout=0.25)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    reader_thread.join(timeout=1.0)
+                    while True:
+                        try:
+                            rem = line_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if rem is None:
+                            break
+                        _emit_line(rem)
+                    break
+                continue
+            if raw_line is None:
+                break
+            _emit_line(raw_line)
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        rc = proc.wait()
+        reader_thread.join(timeout=1.0)
+
+    if cancelled:
+        raise RuntimeError("Cancelled by user.")
+    if timed_out:
+        raise RuntimeError("qiba-msk CLI timed out after {0}s".format(int(timeout_secs)))
+    if rc != 0:
+        raise RuntimeError("qiba-msk CLI failed (rc={0}):\n{1}".format(rc, "\n".join(tail_lines)))
+    return rc
 
 
 def _slice_sort_coord(ds):
@@ -247,6 +360,7 @@ def run(
             json.dump(timings_payload, fh, indent=2)
 
         cli_out_dir = os.path.join(work_dir, "qiba_out")
+        os.makedirs(cli_out_dir, exist_ok=True)
         report_json = os.path.join(work_dir, "qiba_report.json")
         cmd = [
             qiba_cli,
@@ -262,44 +376,11 @@ def run(
         if t2_nii:
             cmd.extend(["--mapss-t2", t2_nii])
 
-        import signal
-
         _prog(0.30, "Running unified neurodesk/webapps qiba-msk CLI ({0})...".format(registration))
         _log("Running: " + " ".join(cmd))
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            start_new_session=True,
-        )
-        deadline = time.time() + 1800.0
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-                proc.wait()
-                raise RuntimeError("Cancelled by user.")
-            if time.time() >= deadline:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-                proc.wait()
-                raise RuntimeError("qiba-msk CLI timed out after 1800s")
-            time.sleep(0.25)
-        out_text = proc.stdout.read() if proc.stdout else ""
-        for line in out_text.splitlines():
-            if line.strip():
-                _log("  [qiba-msk] " + line)
-        if proc.returncode != 0:
-            raise RuntimeError("qiba-msk CLI failed (rc={0}):\n{1}".format(proc.returncode, out_text))
+        _run_qiba_cli(cmd, timeout_secs=1800.0, cancel_event=cancel_event, log_cb=_log)
 
-        with open(report_json, "r", encoding="utf-8") as fh:
-            rep = json.load(fh)
-        art_by_role = dict((a["role"], a["path"]) for a in rep.get("artifacts", []))
+        art_by_role = _load_report_artifacts(report_json, cli_out_dir, "qiba-msk")
 
         labels_data = nifti_dicom.read_nifti(art_by_role["cartilage_labels"])["data"]
         t1rho_data = nifti_dicom.read_nifti(art_by_role["t1rho_map"])["data"]
@@ -339,7 +420,7 @@ def run(
             u16_list, meta = nifti_dicom._encode_pixels_and_window(slices, encoding, fixed_slope=slope, ucum_unit=unit)
             suid = pydicom.uid.generate_uid()
             for idx, (rf, u16) in enumerate(zip(refs, u16_list), 1):
-                ds = pydicom.dcmread(rf)
+                ds = pydicom.dcmread(rf, stop_before_pixels=True)
                 nifti_dicom._finalize_dicom_slice(ds, u16, meta, suid, ser_num, desc, "DERIVED\\PRIMARY\\OTHER", "QIBA MSK (neurodesk/webapps)", idx)
                 ds.save_as(os.path.join(d, "IM_{0:05d}.dcm".format(idx)), write_like_original=False)
             staged_imports.append((d, ser_num, desc, suid))

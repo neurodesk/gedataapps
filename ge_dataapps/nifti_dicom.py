@@ -105,35 +105,28 @@ def _qform_to_affine(quatern_b, quatern_c, quatern_d, qoffset_x, qoffset_y, qoff
     return aff
 
 
-def read_nifti(path):
-    """Read a 3D or 4D NIfTI-1 file (.nii or .nii.gz).
-
-    Returns dict: {"data": ndarray (float64), "affine": 4x4 RAS ndarray, "zooms": (dx, dy, dz), "shape": tuple}
-    """
-    opener = gzip.open if path.lower().endswith(".gz") else open
-    with opener(path, "rb") as fh:
-        raw = fh.read()
-
-    if len(raw) < 348:
+def _parse_nifti_header(hdr, path):
+    """Parse a 348-byte NIfTI-1 header buffer into geometry and payload metadata."""
+    if len(hdr) < 348:
         raise ValueError("NIfTI file too small (<348 bytes): {0}".format(path))
 
-    sizeof_hdr = struct.unpack("<i", raw[0:4])[0]
+    sizeof_hdr = struct.unpack("<i", hdr[0:4])[0]
     endian = "<" if sizeof_hdr == 348 else ">"
-    sizeof_hdr = struct.unpack(endian + "i", raw[0:4])[0]
+    sizeof_hdr = struct.unpack(endian + "i", hdr[0:4])[0]
     if sizeof_hdr != 348:
         raise ValueError("Unsupported NIfTI header size {0} in {1}".format(sizeof_hdr, path))
 
-    dims = struct.unpack(endian + "8h", raw[40:56])
+    dims = struct.unpack(endian + "8h", hdr[40:56])
     ndim = int(dims[0])
-    datatype = struct.unpack(endian + "h", raw[70:72])[0]
-    pixdim = struct.unpack(endian + "8f", raw[76:108])
-    vox_offset = int(struct.unpack(endian + "f", raw[108:112])[0])
-    scl_slope, scl_inter = struct.unpack(endian + "2f", raw[112:120])
-    qform_code, sform_code = struct.unpack(endian + "2h", raw[252:256])
-    quatern = struct.unpack(endian + "6f", raw[256:280])
-    srow_x = struct.unpack(endian + "4f", raw[280:296])
-    srow_y = struct.unpack(endian + "4f", raw[296:312])
-    srow_z = struct.unpack(endian + "4f", raw[312:328])
+    datatype = struct.unpack(endian + "h", hdr[70:72])[0]
+    pixdim = struct.unpack(endian + "8f", hdr[76:108])
+    vox_offset = int(struct.unpack(endian + "f", hdr[108:112])[0])
+    scl_slope, scl_inter = struct.unpack(endian + "2f", hdr[112:120])
+    qform_code, sform_code = struct.unpack(endian + "2h", hdr[252:256])
+    quatern = struct.unpack(endian + "6f", hdr[256:280])
+    srow_x = struct.unpack(endian + "4f", hdr[280:296])
+    srow_y = struct.unpack(endian + "4f", hdr[296:312])
+    srow_z = struct.unpack(endian + "4f", hdr[312:328])
 
     if datatype not in _NIFTI_DTYPES:
         raise ValueError("Unsupported NIfTI datatype {0} in {1}".format(datatype, path))
@@ -145,19 +138,6 @@ def read_nifti(path):
     # Squeeze degenerate 4th dim of size 1
     if len(shape) == 4 and shape[3] == 1:
         shape = shape[:3]
-
-    dt = np.dtype(_NIFTI_DTYPES[datatype]).newbyteorder(endian)
-    n_vox = 1
-    for s in shape:
-        n_vox *= s
-    offset = max(348, vox_offset)
-    arr = np.frombuffer(raw, dtype=dt, count=n_vox, offset=offset)
-    # NIfTI stores data in Fortran order (x fastest)
-    data = arr.reshape(shape, order="F").astype(np.float64)
-
-    if math.isfinite(scl_slope) and scl_slope != 0.0:
-        inter = scl_inter if math.isfinite(scl_inter) else 0.0
-        data = data * float(scl_slope) + float(inter)
 
     if sform_code > 0:
         affine = np.array([
@@ -180,7 +160,75 @@ def read_nifti(path):
         float(np.linalg.norm(affine[:3, 1])),
         float(np.linalg.norm(affine[:3, 2])),
     )
-    return {"data": data, "affine": affine, "zooms": zooms, "shape": data.shape}
+    return {
+        "endian": endian,
+        "datatype": datatype,
+        "vox_offset": vox_offset,
+        "scl_slope": scl_slope,
+        "scl_inter": scl_inter,
+        "shape": shape,
+        "affine": affine,
+        "zooms": zooms,
+    }
+
+
+def read_nifti_header(path):
+    """Read only the 348-byte NIfTI-1 header (.nii or .nii.gz) without decompressing voxel data.
+
+    Returns dict: {"affine": 4x4 RAS ndarray, "zooms": (dx, dy, dz), "shape": tuple}
+    """
+    opener = gzip.open if path.lower().endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        hdr = fh.read(348)
+    meta = _parse_nifti_header(hdr, path)
+    return {
+        "affine": meta["affine"],
+        "zooms": meta["zooms"],
+        "shape": meta["shape"],
+    }
+
+
+def read_nifti(path):
+    """Read a 3D or 4D NIfTI-1 file (.nii or .nii.gz).
+
+    Returns dict: {"data": ndarray (float64), "affine": 4x4 RAS ndarray, "zooms": (dx, dy, dz), "shape": tuple}
+    """
+    opener = gzip.open if path.lower().endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        hdr = fh.read(348)
+        meta = _parse_nifti_header(hdr, path)
+        offset = max(348, meta["vox_offset"])
+        if offset > 348:
+            skip = fh.read(offset - 348)
+            if len(skip) < offset - 348:
+                raise ValueError("NIfTI file truncated before voxel data: {0}".format(path))
+        dt = np.dtype(_NIFTI_DTYPES[meta["datatype"]]).newbyteorder(meta["endian"])
+        n_vox = 1
+        for s in meta["shape"]:
+            n_vox *= s
+        n_bytes = n_vox * dt.itemsize
+        raw = fh.read(n_bytes)
+
+    if len(raw) < n_bytes:
+        raise ValueError(
+            "NIfTI voxel payload truncated ({0} < {1} bytes): {2}".format(len(raw), n_bytes, path)
+        )
+
+    # NIfTI stores data in Fortran order (x fastest); copy into float64 and release raw buffer immediately.
+    arr = np.frombuffer(raw, dtype=dt, count=n_vox)
+    data = arr.reshape(meta["shape"], order="F").astype(np.float64)
+    del arr, raw
+
+    scl_slope = meta["scl_slope"]
+    scl_inter = meta["scl_inter"]
+    if math.isfinite(scl_slope) and scl_slope != 0.0:
+        inter = scl_inter if math.isfinite(scl_inter) else 0.0
+        if scl_slope != 1.0:
+            data *= float(scl_slope)
+        if inter != 0.0:
+            data += float(inter)
+
+    return {"data": data, "affine": meta["affine"], "zooms": meta["zooms"], "shape": data.shape}
 
 
 def align_slice_orientation(arr, iop, ipp, pixel_spacing, src_iop=None, tol=0.9):
@@ -320,11 +368,24 @@ def _resample_volume_to_dicom_slice(vol_3d, inv_affine, ds, order=1, fill_value=
     return sampled, int(in_bounds.sum()), int(rows * cols)
 
 
+def _count_nonzero_slices(slices, check_finite=False):
+    """Count non-zero voxels across 2D slices without stacking a full 3D/4D copy."""
+    total = 0
+    for sl in slices:
+        if check_finite:
+            total += int(np.count_nonzero(np.isfinite(sl) & (sl != 0.0)))
+        else:
+            total += int(np.count_nonzero(sl))
+    return total
+
+
 def _encode_pixels_and_window(slices_f64, encoding, fixed_slope=None, ucum_unit=None):
     """Convert float64 2D slices into GE-friendly 12-bit/16-bit uint16 arrays + DICOM display metadata."""
     raw_stacked = np.stack(slices_f64, axis=0)
     finite_mask = np.isfinite(raw_stacked)
-    if not np.any(finite_mask):
+    if np.all(finite_mask):
+        stacked = raw_stacked
+    elif not np.any(finite_mask):
         stacked = np.zeros_like(raw_stacked)
     else:
         stacked = np.where(finite_mask, raw_stacked, 0.0)
@@ -503,7 +564,7 @@ def _finalize_dicom_slice(ds, pixel_u16, meta, series_uid, series_number, series
     ds.BitsStored = meta["BitsStored"]
     ds.HighBit = meta["HighBit"]
     ds.PixelRepresentation = meta["PixelRepresentation"]
-    ds.PixelData = np.ascontiguousarray(pixel_u16, dtype=np.uint16).tobytes()
+    ds.add_new((0x7FE0, 0x0010), "OW", np.ascontiguousarray(pixel_u16, dtype=np.uint16).tobytes())
 
     if meta.get("RescaleSlope") is not None:
         ds.RescaleSlope = str(meta["RescaleSlope"])
@@ -583,10 +644,10 @@ def write_nifti_to_classic_dicoms(
     inv_affine = np.linalg.inv(affine)
     series_uid = generate_uid()
 
-    # Load and sort reference DICOMs
+    # Load and sort reference DICOM headers (pixel arrays are completely overwritten)
     ref_datasets = []
     for p in reference_dicom_files:
-        ds = pydicom.dcmread(p)
+        ds = pydicom.dcmread(p, stop_before_pixels=True)
         inst = int(getattr(ds, "InstanceNumber", 0))
         z = float(ds.ImagePositionPatient[2]) if hasattr(ds, "ImagePositionPatient") else float(inst)
         ref_datasets.append((inst, z, p, ds))
@@ -634,10 +695,10 @@ def write_nifti_to_classic_dicoms(
             raise RuntimeError("4D output coverage {0:.1f}% < minimum {1}%".format(coverage, min_in_bounds_percent))
         u16_list, meta = _encode_pixels_and_window(all_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
         if encoding == "quantitative-map":
-            raw_arr = np.stack(all_f64, axis=0)
-            nz_count = int(np.count_nonzero(np.where(np.isfinite(raw_arr), raw_arr, 0.0)))
+            nz_count = _count_nonzero_slices(all_f64, check_finite=True)
         else:
-            nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+            nz_count = _count_nonzero_slices(u16_list)
+        del all_f64
         if require_nonzero_voxels and nz_count == 0:
             raise RuntimeError("4D output volume is all-zero; refusing to publish blank series.")
         written = []
@@ -690,10 +751,10 @@ def write_nifti_to_classic_dicoms(
 
         u16_list, meta = _encode_pixels_and_window(aligned_slices, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
         if encoding == "quantitative-map":
-            raw_arr = np.stack(aligned_slices, axis=0)
-            nz_count = int(np.count_nonzero(np.where(np.isfinite(raw_arr), raw_arr, 0.0)))
+            nz_count = _count_nonzero_slices(aligned_slices, check_finite=True)
         else:
-            nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+            nz_count = _count_nonzero_slices(u16_list)
+        del aligned_slices
         if require_nonzero_voxels and nz_count == 0:
             raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
 
@@ -731,25 +792,22 @@ def write_nifti_to_classic_dicoms(
 
     # Default 3D source-slices mode: resample physically onto each unique spatial reference DICOM slice.
     # If reference DICOMs come from a multi-volume 4D acquisition (e.g. DWI -> 3D FA/MD/ICVF map),
-    # deduplicate by physical plane (ImageOrientationPatient + ImagePositionPatient within 0.05 mm)
+    # deduplicate by rounded physical plane (ImagePositionPatient to 0.1 mm, ImageOrientationPatient to 1e-3)
     # so we emit one spatial stack instead of duplicating the 3D map across every gradient volume.
     unique_refs = []
-    seen_planes = []
+    seen_planes = set()
     for entry in ref_datasets:
         ref_ds = entry[3]
         ipp_raw = getattr(ref_ds, "ImagePositionPatient", None)
         iop_raw = getattr(ref_ds, "ImageOrientationPatient", None)
         if ipp_raw is not None and len(ipp_raw) == 3 and iop_raw is not None and len(iop_raw) == 6:
-            ipp_v = np.array([float(x) for x in ipp_raw], dtype=np.float64)
-            iop_v = np.array([float(x) for x in iop_raw], dtype=np.float64)
-            is_dup = False
-            for prev_ipp, prev_iop in seen_planes:
-                if np.linalg.norm(ipp_v - prev_ipp) <= 0.05 and np.max(np.abs(iop_v - prev_iop)) <= 1e-3:
-                    is_dup = True
-                    break
-            if is_dup:
+            plane_key = (
+                tuple(round(float(x), 1) for x in ipp_raw),
+                tuple(round(float(x), 3) for x in iop_raw),
+            )
+            if plane_key in seen_planes:
                 continue
-            seen_planes.append((ipp_v, iop_v))
+            seen_planes.add(plane_key)
         unique_refs.append(entry)
     collapsed_from_4d = len(unique_refs) < len(ref_datasets)
     ref_datasets = unique_refs
@@ -773,10 +831,10 @@ def write_nifti_to_classic_dicoms(
 
     u16_list, meta = _encode_pixels_and_window(slices_f64, encoding, fixed_slope=fixed_slope, ucum_unit=ucum_unit)
     if encoding == "quantitative-map":
-        raw_arr = np.stack(slices_f64, axis=0)
-        nz_count = int(np.count_nonzero(np.where(np.isfinite(raw_arr), raw_arr, 0.0)))
+        nz_count = _count_nonzero_slices(slices_f64, check_finite=True)
     else:
-        nz_count = int(np.count_nonzero(np.stack(u16_list, axis=0)))
+        nz_count = _count_nonzero_slices(u16_list)
+    del slices_f64
     if require_nonzero_voxels and nz_count == 0:
         raise RuntimeError("Output volume is all-zero; refusing to publish blank series.")
 
@@ -914,7 +972,7 @@ def write_burned_in_qc_report(
         _draw_text(canvas, 16, y_line, ln[:78], value=3500, scale=1)
         y_line += 16
 
-    ref_ds = pydicom.dcmread(reference_dicom_file)
+    ref_ds = pydicom.dcmread(reference_dicom_file, stop_before_pixels=True)
     out_ds = ref_ds.copy()
     series_uid = generate_uid()
     meta = {
