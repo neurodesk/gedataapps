@@ -62,7 +62,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/work:ro" opensuse/leap:15.6 bash -eu -c '
             ldd --version
-            command -v python3 >/dev/null 2>&1 || zypper -n install --no-recommends python3-base
+            command -v python3 >/dev/null 2>&1 || { zypper -n mr -d --all && zypper -n mr -e repo-oss && zypper -n install --no-recommends python3-base; }
             python3 --version
             cp -r /work /tmp/gedataapps
             cd /tmp/gedataapps
