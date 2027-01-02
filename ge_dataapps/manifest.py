@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -20,6 +21,126 @@ BUNDLES_DIR = os.environ.get(
     "GE_DATAAPPS_BUNDLES_DIR",
     os.path.join(REPO_ROOT, "bundles"),
 )
+
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _resolve_confined_member_path(member_name, dest_real, is_dir=False):
+    """Validate an archive member path and return its confined destination path."""
+    if not isinstance(member_name, str) or not member_name or "\x00" in member_name:
+        raise ValueError("Archive contains invalid member name: {0!r}".format(member_name))
+    norm = member_name.replace("\\", "/")
+    if norm.startswith("/") or _DRIVE_PREFIX_RE.match(norm):
+        raise ValueError("Archive contains absolute path: {0}".format(member_name))
+    raw_parts = norm.strip("/").split("/") if is_dir else norm.split("/")
+    if ".." in raw_parts:
+        raise ValueError("Archive contains unsafe path traversal: {0}".format(member_name))
+    parts = [p for p in raw_parts if p and p != "."]
+    if not parts:
+        if is_dir:
+            return dest_real
+        raise ValueError("Archive contains empty file path: {0!r}".format(member_name))
+    target = os.path.realpath(os.path.join(dest_real, *parts))
+    if is_dir:
+        if target != dest_real and not target.startswith(dest_real + os.sep):
+            raise ValueError("Archive directory escapes destination: {0}".format(member_name))
+    else:
+        if not target.startswith(dest_real + os.sep):
+            raise ValueError("Archive file escapes destination: {0}".format(member_name))
+    return target
+
+
+def _safe_extract_tar_gz(archive_path, dest_dir):
+    """Validate all tar.gz members before extracting (Python 3.6 compatible)."""
+    dest_real = os.path.realpath(dest_dir)
+    max_bytes = scanner_descriptor.MAX_UNCOMPRESSED_BYTES
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        planned = []
+        total_bytes = 0
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError("Archive contains disallowed non-regular entry: {0}".format(member.name))
+            if member.isdir():
+                target = _resolve_confined_member_path(member.name, dest_real, is_dir=True)
+                planned.append((member, target, True))
+                continue
+            if not member.isfile():
+                raise ValueError("Archive contains unsupported member type: {0}".format(member.name))
+            if member.size < 0:
+                raise ValueError("Archive contains negative member size: {0}".format(member.name))
+            total_bytes += int(member.size)
+            if total_bytes > max_bytes:
+                raise ValueError("Archive exceeds maximum allowed uncompressed size")
+            target = _resolve_confined_member_path(member.name, dest_real, is_dir=False)
+            planned.append((member, target, False))
+
+        written_bytes = 0
+        for member, target, is_dir in planned:
+            if is_dir:
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                raise ValueError("Unable to read archive member: {0}".format(member.name))
+            with src, open(target, "wb") as out_fh:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written_bytes += len(chunk)
+                    if written_bytes > max_bytes:
+                        raise ValueError("Archive exceeds maximum allowed uncompressed size")
+                    out_fh.write(chunk)
+            os.chmod(target, (member.mode & 0o777) or 0o644)
+
+
+def _safe_extract_zip(archive_path, dest_dir):
+    """Validate all zip members before extracting (Python 3.6 compatible)."""
+    dest_real = os.path.realpath(dest_dir)
+    max_bytes = scanner_descriptor.MAX_UNCOMPRESSED_BYTES
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        infos = zf.infolist()
+        planned = []
+        total_bytes = 0
+        for info in infos:
+            mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            if file_type != 0 and file_type not in (stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError("Archive contains disallowed non-regular entry: {0}".format(info.filename))
+            is_dir = info.filename.replace("\\", "/").endswith("/") or file_type == stat.S_IFDIR
+            if is_dir:
+                target = _resolve_confined_member_path(info.filename, dest_real, is_dir=True)
+                planned.append((info, target, True, mode))
+                continue
+            if info.file_size < 0:
+                raise ValueError("Archive contains negative member size: {0}".format(info.filename))
+            total_bytes += int(info.file_size)
+            if total_bytes > max_bytes:
+                raise ValueError("Archive exceeds maximum allowed uncompressed size")
+            target = _resolve_confined_member_path(info.filename, dest_real, is_dir=False)
+            planned.append((info, target, False, mode))
+
+        written_bytes = 0
+        for info, target, is_dir, mode in planned:
+            if is_dir:
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as out_fh:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written_bytes += len(chunk)
+                    if written_bytes > max_bytes:
+                        raise ValueError("Archive exceeds maximum allowed uncompressed size")
+                    out_fh.write(chunk)
+            perm = mode & 0o777
+            if perm:
+                os.chmod(target, perm)
 
 
 def list_app_ids(apps_dir=None, bundles_dir=None):
@@ -283,8 +404,7 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, self_co
             if fname.endswith(".tar.gz") or fname.endswith(".tgz"):
                 ext_dir = os.path.join(tmp_dir, "extracted")
                 os.makedirs(ext_dir, exist_ok=True)
-                with tarfile.open(dl_path, "r:gz") as tf:
-                    tf.extractall(ext_dir)
+                _safe_extract_tar_gz(dl_path, ext_dir)
                 entries = [e for e in os.listdir(ext_dir) if not e.startswith(".")]
                 src_root = (
                     os.path.join(ext_dir, entries[0])
@@ -294,33 +414,33 @@ def install_bundle(app_id, bundles_dir=None, apps_dir=None, force=False, self_co
                 if os.path.dirname(rel):
                     if os.path.isdir(target_dir):
                         shutil.rmtree(target_dir)
-                    shutil.copytree(src_root, target_dir, symlinks=True)
+                    shutil.copytree(src_root, target_dir, symlinks=False)
                 else:
                     for item in os.listdir(src_root):
                         s = os.path.join(src_root, item)
                         d = os.path.join(bdir, item)
-                        if os.path.isdir(s) and not os.path.islink(s):
+                        if os.path.islink(s):
+                            raise ValueError("Refusing to stage symlink from archive: {0}".format(item))
+                        if os.path.isdir(s):
                             if os.path.isdir(d):
                                 shutil.rmtree(d)
-                            shutil.copytree(s, d, symlinks=True)
+                            shutil.copytree(s, d, symlinks=False)
                         else:
                             if os.path.lexists(d):
                                 os.unlink(d)
-                            if os.path.islink(s):
-                                os.symlink(os.readlink(s), d)
-                            else:
-                                shutil.copy2(s, d)
+                            shutil.copy2(s, d)
             elif fname.endswith(".zip"):
                 ext_dir = os.path.join(tmp_dir, "extracted")
                 os.makedirs(ext_dir, exist_ok=True)
-                with zipfile.ZipFile(dl_path, "r") as zf:
-                    zf.extractall(ext_dir)
+                _safe_extract_zip(dl_path, ext_dir)
                 bin_name = os.path.basename(rel)
                 found = None
                 for root, _, files in os.walk(ext_dir):
                     if bin_name in files:
-                        found = os.path.join(root, bin_name)
-                        break
+                        cand = os.path.join(root, bin_name)
+                        if not os.path.islink(cand):
+                            found = cand
+                            break
                 if not found:
                     raise RuntimeError("Could not find {0} inside {1}".format(bin_name, fname))
                 dst = os.path.join(bdir, rel)

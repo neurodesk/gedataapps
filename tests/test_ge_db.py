@@ -257,6 +257,20 @@ class TestGeDb(unittest.TestCase):
         self.assertEqual(assigned["magnitude"]["image_set_id"], "2")
         self.assertEqual(assigned["mask"]["image_set_id"], "3")
 
+    def test_list_series_detects_components_once_per_series(self):
+        fake_rows = [[
+            "10", "1", "2", "5", "1.2.3.5", "MR",
+            "ORIGINAL\\PRIMARY\\OTHER", "QSM Ax SWAN", "120", "100",
+        ]]
+        with mock.patch.object(ge_db, "run_sql_rows", return_value=fake_rows), \
+             mock.patch.object(ge_db, "_sample_pool_files", return_value=["/fake/s1.dcm", "/fake/s2.dcm"]), \
+             mock.patch.object(ge_db, "_detect_series_components", return_value=["imaginary", "real"]) as mock_det:
+            res = ge_db.list_series(1)
+        mock_det.assert_called_once_with(["/fake/s1.dcm", "/fake/s2.dcm"])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["components"], ["imaginary", "real"])
+        self.assertEqual(res[0]["role"], "complex")
+
 
 if __name__ == "__main__":
     unittest.main()

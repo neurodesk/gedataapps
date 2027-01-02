@@ -7,6 +7,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +78,133 @@ class TestQibaMskEngine(unittest.TestCase):
         self.assertNotIn("_find_node_onnx_runtime", src)
         self.assertIn("--registration", src)
         self.assertIn("--report", src)
+
+    def test_run_qiba_cli_drains_large_stdout_without_deadlock(self):
+        # Emit >192 KiB to stdout (well above Linux 64 KiB pipe buffer) and verify prompt completion
+        logged = []
+        cmd = [
+            sys.executable,
+            "-c",
+            "for i in range(2048): print('line-%04d-' % i + 'x' * 96)",
+        ]
+        rc = qiba_msk._run_qiba_cli(cmd, timeout_secs=15.0, log_cb=logged.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(logged), 2048)
+        self.assertIn("line-0000-", logged[0])
+        self.assertIn("line-2047-", logged[-1])
+
+    def test_run_qiba_cli_cancel_and_report_path_confinement(self):
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.2, cancel_ev.set)
+        timer.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                qiba_msk._run_qiba_cli(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    timeout_secs=15.0,
+                    cancel_event=cancel_ev,
+                )
+            self.assertIn("Cancelled", str(ctx.exception))
+        finally:
+            timer.cancel()
+
+        cli_out_dir = os.path.join(self.tmp, "qiba_out")
+        os.makedirs(cli_out_dir)
+        inside_file = os.path.join(cli_out_dir, "labels.nii")
+        outside_file = os.path.join(self.tmp, "outside.nii")
+        with open(inside_file, "wb") as fh:
+            fh.write(b"ok")
+        with open(outside_file, "wb") as fh:
+            fh.write(b"outside")
+
+        # Valid confined report
+        rep_ok = os.path.join(self.tmp, "rep_ok.json")
+        with open(rep_ok, "w", encoding="utf-8") as fh:
+            json.dump({"artifacts": [{"role": "cartilage_labels", "path": "labels.nii"}]}, fh)
+        arts = qiba_msk._load_report_artifacts(rep_ok, cli_out_dir, "qiba-msk")
+        self.assertEqual(arts["cartilage_labels"], os.path.realpath(inside_file))
+
+        # Relative traversal escape rejected
+        rep_trav = os.path.join(self.tmp, "rep_trav.json")
+        with open(rep_trav, "w", encoding="utf-8") as fh:
+            json.dump({"artifacts": [{"role": "cartilage_labels", "path": "../outside.nii"}]}, fh)
+        with self.assertRaises(RuntimeError):
+            qiba_msk._load_report_artifacts(rep_trav, cli_out_dir, "qiba-msk")
+
+        # Symlink inside cli_out_dir pointing outside rejected
+        sym_path = os.path.join(cli_out_dir, "sym_escape.nii")
+        os.symlink(outside_file, sym_path)
+        rep_sym = os.path.join(self.tmp, "rep_sym.json")
+        with open(rep_sym, "w", encoding="utf-8") as fh:
+            json.dump({"artifacts": [{"role": "cartilage_labels", "path": sym_path}]}, fh)
+        with self.assertRaises(RuntimeError):
+            qiba_msk._load_report_artifacts(rep_sym, cli_out_dir, "qiba-msk")
+
+    def test_run_qiba_cli_timeout_sigkills_sigterm_ignoring_child_and_group(self):
+        # 1) Direct child ignores SIGTERM and holds stdout open: must escalate to SIGKILL promptly.
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            qiba_msk._run_qiba_cli(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "print('ready', flush=True); time.sleep(30)",
+                ],
+                timeout_secs=0.4,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(elapsed, 2.5)
+
+        # 2) Direct child exits on SIGTERM, while a grandchild ignores SIGTERM and holds stdout open:
+        #    entire process group must be SIGKILL'd without blocking on pipe close.
+        logged = []
+        gc_script = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print(\"GCPID=%d\" % os.getpid(), flush=True); time.sleep(30)']); "
+            "time.sleep(30)"
+        )
+        t1 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx2:
+            qiba_msk._run_qiba_cli(
+                [sys.executable, "-c", gc_script],
+                timeout_secs=0.8,
+                log_cb=logged.append,
+            )
+        elapsed2 = time.monotonic() - t1
+        self.assertIn("timed out", str(ctx2.exception))
+        self.assertLess(elapsed2, 3.5)
+        gc_pids = [int(ln.split("GCPID=", 1)[1].strip()) for ln in logged if "GCPID=" in ln]
+        self.assertEqual(len(gc_pids), 1)
+        # Grandchild must have been terminated by SIGKILL to the process group.
+        deadline_check = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline_check:
+            try:
+                os.kill(gc_pids[0], 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, "Grandchild process {0} survived timeout cleanup".format(gc_pids[0]))
+
+        # 3) Child closes stdout early and keeps sleeping: must still honor timeout instead of hanging.
+        t2 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx3:
+            qiba_msk._run_qiba_cli(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, time; os.close(1); os.close(2); time.sleep(30)",
+                ],
+                timeout_secs=0.4,
+            )
+        elapsed3 = time.monotonic() - t2
+        self.assertIn("timed out", str(ctx3.exception))
+        self.assertLess(elapsed3, 2.5)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -528,6 +529,171 @@ class TestNiftiDicom(unittest.TestCase):
         for tag in ((0x0018, 0x9087), (0x0018, 0x9075), (0x0020, 0x0100), (0x0020, 0x0105), (0x0020, 0x1002)):
             self.assertNotIn(tag, ds0)
         self.assertEqual(ds0.VOILUTFunction, "LINEAR_EXACT")
+
+    def test_3d_output_from_4d_reference_dicoms_deduplicates_jitter_across_rounding_boundary(self):
+        ref_dir = os.path.join(self.tmp, "ref_4d_jitter")
+        os.makedirs(ref_dir)
+        # 6 planes positioned directly on both 0.1 mm floor boundaries (0.0, 4.0, 8.0) and
+        # 0.05 mm round(x, 1) boundaries (2.05, 6.05, 10.05), repeated across 2 volumes with
+        # +/-0.00001 mm IPP jitter and +/-0.00001 IOP jitter across rounding boundaries.
+        base_refs = _write_synthetic_dicom_stack(ref_dir, nx=8, ny=8, nz=6)
+        base_z = [0.0, 2.05, 4.0, 6.05, 8.0, 10.05]
+        all_refs = []
+        inst = 1
+        for vol_idx, jitter in enumerate((-0.00001, +0.00001)):
+            for plane_idx, src_path in enumerate(base_refs):
+                ds = pydicom.dcmread(src_path)
+                ds.InstanceNumber = inst
+                ds.SOPInstanceUID = pydicom.uid.generate_uid()
+                ds.ImagePositionPatient = [
+                    "{0:.6f}".format(0.05 + jitter),
+                    "{0:.6f}".format(0.0 + jitter),
+                    "{0:.6f}".format(base_z[plane_idx] + jitter),
+                ]
+                ds.ImageOrientationPatient = [
+                    "1.0",
+                    "{0:.6f}".format(0.0005 + jitter),
+                    "0.0",
+                    "0.0",
+                    "1.0",
+                    "0.0",
+                ]
+                ds.add_new((0x0018, 0x9087), "FD", float(vol_idx * 1000.0))
+                dst = os.path.join(ref_dir, "JITTER_{0:04d}.dcm".format(inst))
+                ds.save_as(dst, write_like_original=False)
+                all_refs.append(dst)
+                inst += 1
+
+        affine = np.diag([-1.0, -1.0, 2.0, 1.0])
+        vol_fa = np.linspace(0.05, 0.95, 8 * 8 * 6, dtype=np.float32).reshape((8, 8, 6))
+        nii_fa = os.path.join(self.tmp, "fa_jitter.nii.gz")
+        _write_test_nifti_gz(nii_fa, vol_fa, affine, datatype=16)
+
+        out_fa = os.path.join(self.tmp, "out_fa_jitter")
+        res = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_fa,
+            reference_dicom_files=all_refs,
+            dest_dir=out_fa,
+            series_number=611,
+            series_description="DTI FA Jitter",
+            encoding="quantitative-map",
+            ucum_unit="1",
+        )
+        # 6 planes x 2 volumes with +/-0.00001 mm jitter must collapse to 6 slices, not 12.
+        self.assertEqual(len(res["written_files"]), 6)
+        ds0 = pydicom.dcmread(res["written_files"][0])
+        self.assertNotIn((0x0018, 0x9087), ds0)
+
+        # Verify distinct planes separated by > 0.05 mm (e.g. 0.1 mm) are preserved and not over-collapsed.
+        extra_ds = pydicom.dcmread(all_refs[0])
+        extra_ds.InstanceNumber = inst
+        extra_ds.SOPInstanceUID = pydicom.uid.generate_uid()
+        extra_ds.ImagePositionPatient = ["0.05", "0.0", "0.10"]
+        extra_path = os.path.join(ref_dir, "JITTER_{0:04d}.dcm".format(inst))
+        extra_ds.save_as(extra_path, write_like_original=False)
+        res_extra = nifti_dicom.write_nifti_to_classic_dicoms(
+            nifti_path=nii_fa,
+            reference_dicom_files=all_refs + [extra_path],
+            dest_dir=os.path.join(self.tmp, "out_fa_jitter_extra"),
+            series_number=612,
+            series_description="DTI FA Jitter Extra",
+            encoding="quantitative-map",
+            ucum_unit="1",
+        )
+        self.assertEqual(len(res_extra["written_files"]), 7)
+
+    def test_read_nifti_header_matches_read_nifti_without_reading_voxel_payload(self):
+        affine = np.array([
+            [-1.2, 0.0, 0.0, 12.5],
+            [0.0, -0.8, 0.0, -4.0],
+            [0.0, 0.0, 2.5, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        vol = np.linspace(1.0, 50.0, 8 * 10 * 4 * 2, dtype=np.float32).reshape((8, 10, 4, 2))
+        nii_gz = os.path.join(self.tmp, "vol4d.nii.gz")
+        _write_test_nifti_gz(nii_gz, vol, affine, datatype=16)
+
+        hdr = nifti_dicom.read_nifti_header(nii_gz)
+        full = nifti_dicom.read_nifti(nii_gz)
+        self.assertEqual(full["data"].dtype, np.float64)
+        self.assertEqual(hdr["shape"], full["shape"])
+        self.assertTrue(np.allclose(hdr["affine"], full["affine"]))
+        self.assertTrue(np.allclose(hdr["zooms"], full["zooms"]))
+
+        # Verify read_nifti_header only reads 348 bytes (succeeds even with header-only file)
+        hdr_only = os.path.join(self.tmp, "hdr_only.nii.gz")
+        with gzip.open(nii_gz, "rb") as src, gzip.open(hdr_only, "wb") as dst:
+            dst.write(src.read(348))
+        hdr2 = nifti_dicom.read_nifti_header(hdr_only)
+        self.assertEqual(hdr2["shape"], (8, 10, 4, 2))
+        self.assertTrue(np.allclose(hdr2["affine"], affine))
+        with self.assertRaises(ValueError):
+            nifti_dicom.read_nifti(hdr_only)
+
+    def test_stop_before_pixels_dicom_writing_parity(self):
+        ref_dir = os.path.join(self.tmp, "ref_parity")
+        os.makedirs(ref_dir)
+        refs = _write_synthetic_dicom_stack(ref_dir, nx=12, ny=10, nz=4)
+
+        affine = np.array([
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        vol = np.linspace(10.0, 1200.0, 12 * 10 * 4, dtype=np.float32).reshape((12, 10, 4))
+        nii_path = os.path.join(self.tmp, "parity.nii.gz")
+        _write_test_nifti_gz(nii_path, vol, affine, datatype=16)
+
+        orig_dcmread = pydicom.dcmread
+        seen_stop_flags = []
+
+        def _spy_dcmread(fp, *args, **kwargs):
+            seen_stop_flags.append(bool(kwargs.get("stop_before_pixels", False)))
+            return orig_dcmread(fp, *args, **kwargs)
+
+        out_fast = os.path.join(self.tmp, "out_fast")
+        with mock.patch.object(nifti_dicom.pydicom, "dcmread", side_effect=_spy_dcmread):
+            res_fast = nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_path,
+                reference_dicom_files=refs,
+                dest_dir=out_fast,
+                series_number=701,
+                series_description="Parity Fast",
+                encoding="intensity-image",
+            )
+        self.assertEqual(seen_stop_flags, [True] * len(refs))
+
+        # Compare against reading full DICOMs (stop_before_pixels=False)
+        def _full_dcmread(fp, *args, **kwargs):
+            kwargs = dict(kwargs)
+            kwargs["stop_before_pixels"] = False
+            return orig_dcmread(fp, *args, **kwargs)
+
+        out_full = os.path.join(self.tmp, "out_full")
+        with mock.patch.object(nifti_dicom.pydicom, "dcmread", side_effect=_full_dcmread):
+            res_full = nifti_dicom.write_nifti_to_classic_dicoms(
+                nifti_path=nii_path,
+                reference_dicom_files=refs,
+                dest_dir=out_full,
+                series_number=701,
+                series_description="Parity Fast",
+                encoding="intensity-image",
+            )
+
+        self.assertEqual(len(res_fast["written_files"]), len(res_full["written_files"]))
+        for p_fast, p_full in zip(res_fast["written_files"], res_full["written_files"]):
+            ds_fast = orig_dcmread(p_fast)
+            ds_full = orig_dcmread(p_full)
+            self.assertEqual(ds_fast["PixelData"].VR, "OW")
+            self.assertTrue(np.array_equal(ds_fast.pixel_array, ds_full.pixel_array))
+            fast_tags = set(ds_fast.keys())
+            full_tags = set(ds_full.keys())
+            self.assertEqual(fast_tags, full_tags)
+            for tag in fast_tags:
+                if tag in ((0x0008, 0x0018), (0x0020, 0x000E), (0x7FE0, 0x0010)):
+                    continue
+                self.assertEqual(ds_fast[tag].value, ds_full[tag].value, msg="Mismatch on tag {0}".format(tag))
 
 
 if __name__ == "__main__":

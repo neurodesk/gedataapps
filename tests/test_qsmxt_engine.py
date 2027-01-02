@@ -184,6 +184,11 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
             def __init__(self, cmd):
                 bids_dir = cmd[2]
                 out_dir = cmd[3]
+                work_dir = os.path.dirname(bids_dir)
+                dicoms_root = os.path.join(work_dir, "dicoms")
+                observed["dicoms_remaining"] = os.listdir(dicoms_root) if os.path.isdir(dicoms_root) else []
+                source_ref_dir = cmd[cmd.index("--source-dicom") + 1]
+                observed["source_ref_files"] = sorted(os.listdir(source_ref_dir)) if os.path.isdir(source_ref_dir) else []
                 anat = os.path.join(bids_dir, "sub-01", "anat")
                 observed["bids_files"] = sorted(os.listdir(anat))
                 with open(os.path.join(anat, "sub-01_echo-1_part-real_MEGRE.json"), "r", encoding="utf-8") as fh:
@@ -214,6 +219,8 @@ class TestQsmxtRealImagSupport(unittest.TestCase):
             )
 
         self.assertEqual(res["app_id"], "qsmxt")
+        self.assertEqual(observed["dicoms_remaining"], [])
+        self.assertEqual(observed["source_ref_files"], ["ref_00001.dcm"])
         self.assertEqual(
             observed["bids_files"],
             [

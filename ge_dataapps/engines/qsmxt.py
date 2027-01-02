@@ -495,6 +495,10 @@ def run(
         _check_cancel()
         _prog(0.08, "Copying DICOMs & converting to NIfTI (dcm2niix)...")
         dicoms_dir = os.path.join(work_dir, "dicoms")
+        # Keep a lightweight single-DICOM reference directory for qsmxt --export-dicom --source-dicom
+        # so multi-echo SWAN inputs can be freed immediately after dcm2niix completes.
+        source_dicom_ref_dir = os.path.join(work_dir, "source_dicom_ref")
+        os.makedirs(source_dicom_ref_dir, exist_ok=True)
         parts = {"mag": [], "phase": [], "real": [], "imag": []}
         ref_dicom_path = None
 
@@ -505,25 +509,25 @@ def run(
             tag = "s{0}_{1}".format(s.get("image_set_id", idx), roles[0])
             s_dicom_dir = os.path.join(dicoms_dir, tag)
             os.makedirs(s_dicom_dir, exist_ok=True)
-            for i, src in enumerate(entry["files"], 1):
-                dst = os.path.join(s_dicom_dir, "img_{0:05d}.dcm".format(i))
-                _link_or_copy(src, dst)
-                if ref_dicom_path is None:
-                    ref_dicom_path = dst
+            try:
+                for i, src in enumerate(entry["files"], 1):
+                    dst = os.path.join(s_dicom_dir, "img_{0:05d}.dcm".format(i))
+                    _link_or_copy(src, dst)
+                    if ref_dicom_path is None:
+                        ref_dst = os.path.join(source_dicom_ref_dir, "ref_00001.dcm")
+                        shutil.copy2(dst, ref_dst)
+                        ref_dicom_path = ref_dst
 
-            fallback_role = roles[0] if len(roles) == 1 and s.get("role") != "complex" else None
-            nii_dir = os.path.join(work_dir, "nifti_" + tag)
-            converted = _run_dcm2niix(dcm2niix_bin, s_dicom_dir, nii_dir, tag, _log)
-            for tup in converted:
-                part = _classify_nifti_part(tup[2], tup[4], fallback_role=fallback_role)
-                parts[part].append(tup)
+                fallback_role = roles[0] if len(roles) == 1 and s.get("role") != "complex" else None
+                nii_dir = os.path.join(work_dir, "nifti_" + tag)
+                converted = _run_dcm2niix(dcm2niix_bin, s_dicom_dir, nii_dir, tag, _log)
+                for tup in converted:
+                    part = _classify_nifti_part(tup[2], tup[4], fallback_role=fallback_role)
+                    parts[part].append(tup)
+            finally:
+                shutil.rmtree(s_dicom_dir, ignore_errors=True)
 
         ref_ds = pydicom.dcmread(ref_dicom_path, stop_before_pixels=True)
-        # Keep a lightweight single-DICOM reference directory for qsmxt --export-dicom --source-dicom
-        # so multi-echo 4608-slice SWAN inputs don't need to be re-scanned for study/patient identity.
-        source_dicom_ref_dir = os.path.join(work_dir, "source_dicom_ref")
-        os.makedirs(source_dicom_ref_dir, exist_ok=True)
-        shutil.copy2(ref_dicom_path, os.path.join(source_dicom_ref_dir, "ref_00001.dcm"))
 
         _log("Detected NIfTI signal parts: mag={0}, phase={1}, real={2}, imag={3}".format(
             len(parts["mag"]), len(parts["phase"]), len(parts["real"]), len(parts["imag"])

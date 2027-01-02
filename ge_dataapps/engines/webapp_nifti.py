@@ -486,8 +486,8 @@ def run(
         input_hdr_shape = None
         input_hdr_affine = None
         if any(j.get("grid_check") == "exact-input" for j in volume_jobs):
-            in_info = nifti_dicom.read_nifti(primary_nifti)
-            input_hdr_shape = tuple(in_info["data"].shape[:3])
+            in_info = nifti_dicom.read_nifti_header(primary_nifti)
+            input_hdr_shape = tuple(in_info["shape"][:3])
             input_hdr_affine = _np.asarray(in_info["affine"], dtype=_np.float64)
 
         for idx, job in enumerate(volume_jobs):
@@ -501,8 +501,8 @@ def run(
             _log("Located output '{0}': {1}".format(out_spec["id"], out_nii))
 
             if job.get("grid_check") == "exact-input" and input_hdr_shape is not None:
-                out_info = nifti_dicom.read_nifti(out_nii)
-                out_shape = tuple(out_info["data"].shape[:3])
+                out_info = nifti_dicom.read_nifti_header(out_nii)
+                out_shape = tuple(out_info["shape"][:3])
                 out_affine = _np.asarray(out_info["affine"], dtype=_np.float64)
                 if out_shape != input_hdr_shape:
                     raise RuntimeError(
