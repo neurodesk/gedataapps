@@ -13,16 +13,16 @@ Keeps strictly GE-specific DICOM I/O in `gedataapps`:
      imports them into GE `dbexpress`.
 """
 
+import codecs
 from collections import deque
 import json
 import os
-import queue
+import selectors
 import shutil
 import signal
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 
 import numpy as np
@@ -32,24 +32,57 @@ from .. import ge_db, manifest as manifest_mod, nifti_dicom
 from .webapp_nifti import _load_report_artifacts
 
 
-def _kill_proc_group(proc):
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except Exception:
+def _kill_proc_group(proc, pgid=None, grace_secs=0.5):
+    """Send SIGTERM to the child process group, escalating to SIGKILL if any member survives."""
+    if pgid is None:
         try:
-            proc.terminate()
+            pgid = os.getpgid(proc.pid)
+        except Exception:
+            pgid = proc.pid
+
+    def _signal_group(sig):
+        try:
+            os.killpg(pgid, sig)
+            return
+        except ProcessLookupError:
+            return
         except Exception:
             pass
-    try:
-        proc.wait(timeout=3)
-    except Exception:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            try:
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
                 proc.kill()
-            except Exception:
-                pass
+        except Exception:
+            pass
+
+    def _group_alive():
+        if proc.poll() is None:
+            return True
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+
+    _signal_group(signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, float(grace_secs))
+    if proc.poll() is None:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except Exception:
+            pass
+
+    while _group_alive() and time.monotonic() < deadline:
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    if _group_alive():
+        _signal_group(signal.SIGKILL)
         try:
             proc.wait(timeout=5)
         except Exception:
@@ -62,28 +95,15 @@ def _run_qiba_cli(cmd, timeout_secs=1800.0, cancel_event=None, log_cb=None):
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        universal_newlines=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
         start_new_session=True,
     )
-    line_q = queue.Queue()
-
-    def _reader():
-        try:
-            if proc.stdout is not None:
-                for raw_line in iter(proc.stdout.readline, ""):
-                    line_q.put(raw_line)
-        finally:
-            line_q.put(None)
-
-    reader_thread = threading.Thread(target=_reader)
-    reader_thread.daemon = True
-    reader_thread.start()
+    try:
+        pgid = os.getpgid(proc.pid)
+    except Exception:
+        pgid = proc.pid
 
     tail_lines = deque(maxlen=500)
-    deadline = time.time() + float(timeout_secs)
+    deadline = time.monotonic() + float(timeout_secs)
     timed_out = False
     cancelled = False
 
@@ -94,47 +114,102 @@ def _run_qiba_cli(cmd, timeout_secs=1800.0, cancel_event=None, log_cb=None):
             if log_cb:
                 log_cb("  [qiba-msk] " + ln)
 
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+
+    def _feed_bytes(chunk, final=False):
+        nonlocal pending
+        text = decoder.decode(chunk, final=final)
+        if text:
+            pending += text
+            while True:
+                idx = pending.find("\n")
+                if idx == -1:
+                    break
+                _emit_line(pending[:idx])
+                pending = pending[idx + 1:]
+        if final and pending:
+            _emit_line(pending)
+            pending = ""
+
+    sel = selectors.DefaultSelector()
+    pipe_open = proc.stdout is not None
+    pipe_fd = None
+    if pipe_open:
+        pipe_fd = proc.stdout.fileno()
+        sel.register(pipe_fd, selectors.EVENT_READ)
+
+    rc = None
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                _kill_proc_group(proc)
+                _kill_proc_group(proc, pgid=pgid)
                 break
-            if time.time() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 timed_out = True
-                _kill_proc_group(proc)
+                _kill_proc_group(proc, pgid=pgid)
                 break
-            try:
-                raw_line = line_q.get(timeout=0.25)
-            except queue.Empty:
+
+            wait_s = min(0.25, remaining)
+            if pipe_open:
+                events = sel.select(timeout=wait_s)
+                if events:
+                    chunk = os.read(pipe_fd, 65536)
+                    if not chunk:
+                        _feed_bytes(b"", final=True)
+                        sel.unregister(pipe_fd)
+                        pipe_open = False
+                    else:
+                        _feed_bytes(chunk, final=False)
+                        continue
                 if proc.poll() is not None:
-                    reader_thread.join(timeout=1.0)
-                    while True:
-                        try:
-                            rem = line_q.get_nowait()
-                        except queue.Empty:
+                    while pipe_open and sel.select(timeout=0.0):
+                        chunk = os.read(pipe_fd, 65536)
+                        if not chunk:
+                            _feed_bytes(b"", final=True)
+                            sel.unregister(pipe_fd)
+                            pipe_open = False
                             break
-                        if rem is None:
-                            break
-                        _emit_line(rem)
+                        _feed_bytes(chunk, final=False)
+                    if pipe_open:
+                        _feed_bytes(b"", final=True)
+                        sel.unregister(pipe_fd)
+                        pipe_open = False
                     break
-                continue
-            if raw_line is None:
-                break
-            _emit_line(raw_line)
+            else:
+                try:
+                    proc.wait(timeout=min(0.05, wait_s))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
         try:
             if proc.stdout is not None:
                 proc.stdout.close()
         except Exception:
             pass
-        rc = proc.wait()
-        reader_thread.join(timeout=1.0)
+        if proc.poll() is None:
+            _kill_proc_group(proc, pgid=pgid)
+        try:
+            rc = proc.wait(timeout=5)
+        except Exception:
+            rc = proc.poll()
 
     if cancelled:
         raise RuntimeError("Cancelled by user.")
     if timed_out:
-        raise RuntimeError("qiba-msk CLI timed out after {0}s".format(int(timeout_secs)))
+        timeout_label = (
+            str(int(timeout_secs))
+            if float(timeout_secs).is_integer()
+            else "{0:g}".format(float(timeout_secs))
+        )
+        raise RuntimeError("qiba-msk CLI timed out after {0}s".format(timeout_label))
     if rc != 0:
         raise RuntimeError("qiba-msk CLI failed (rc={0}):\n{1}".format(rc, "\n".join(tail_lines)))
     return rc

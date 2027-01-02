@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -138,6 +139,72 @@ class TestQibaMskEngine(unittest.TestCase):
             json.dump({"artifacts": [{"role": "cartilage_labels", "path": sym_path}]}, fh)
         with self.assertRaises(RuntimeError):
             qiba_msk._load_report_artifacts(rep_sym, cli_out_dir, "qiba-msk")
+
+    def test_run_qiba_cli_timeout_sigkills_sigterm_ignoring_child_and_group(self):
+        # 1) Direct child ignores SIGTERM and holds stdout open: must escalate to SIGKILL promptly.
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            qiba_msk._run_qiba_cli(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "print('ready', flush=True); time.sleep(30)",
+                ],
+                timeout_secs=0.4,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(elapsed, 2.5)
+
+        # 2) Direct child exits on SIGTERM, while a grandchild ignores SIGTERM and holds stdout open:
+        #    entire process group must be SIGKILL'd without blocking on pipe close.
+        logged = []
+        gc_script = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print(\"GCPID=%d\" % os.getpid(), flush=True); time.sleep(30)']); "
+            "time.sleep(30)"
+        )
+        t1 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx2:
+            qiba_msk._run_qiba_cli(
+                [sys.executable, "-c", gc_script],
+                timeout_secs=0.8,
+                log_cb=logged.append,
+            )
+        elapsed2 = time.monotonic() - t1
+        self.assertIn("timed out", str(ctx2.exception))
+        self.assertLess(elapsed2, 3.5)
+        gc_pids = [int(ln.split("GCPID=", 1)[1].strip()) for ln in logged if "GCPID=" in ln]
+        self.assertEqual(len(gc_pids), 1)
+        # Grandchild must have been terminated by SIGKILL to the process group.
+        deadline_check = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline_check:
+            try:
+                os.kill(gc_pids[0], 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, "Grandchild process {0} survived timeout cleanup".format(gc_pids[0]))
+
+        # 3) Child closes stdout early and keeps sleeping: must still honor timeout instead of hanging.
+        t2 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx3:
+            qiba_msk._run_qiba_cli(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, time; os.close(1); os.close(2); time.sleep(30)",
+                ],
+                timeout_secs=0.4,
+            )
+        elapsed3 = time.monotonic() - t2
+        self.assertIn("timed out", str(ctx3.exception))
+        self.assertLess(elapsed3, 2.5)
 
 
 if __name__ == "__main__":

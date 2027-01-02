@@ -792,22 +792,48 @@ def write_nifti_to_classic_dicoms(
 
     # Default 3D source-slices mode: resample physically onto each unique spatial reference DICOM slice.
     # If reference DICOMs come from a multi-volume 4D acquisition (e.g. DWI -> 3D FA/MD/ICVF map),
-    # deduplicate by rounded physical plane (ImagePositionPatient to 0.1 mm, ImageOrientationPatient to 1e-3)
-    # so we emit one spatial stack instead of duplicating the 3D map across every gradient volume.
+    # deduplicate by physical plane (ImagePositionPatient within 0.05 mm and ImageOrientationPatient
+    # within 1e-3) using a 0.1 mm spatial hash bucket (checking all 27 neighboring 3D buckets) so
+    # deduplication stays O(N) without missing jittered positions across rounding boundaries.
     unique_refs = []
-    seen_planes = set()
+    seen_plane_buckets = {}
+    _IPP_TOL = 0.05
+    _IOP_TOL = 1e-3
+    _BUCKET_SCALE = 10.0  # 0.1 mm cells (> _IPP_TOL, so any match within 0.05 mm lies in a +/-1 neighbor)
     for entry in ref_datasets:
         ref_ds = entry[3]
         ipp_raw = getattr(ref_ds, "ImagePositionPatient", None)
         iop_raw = getattr(ref_ds, "ImageOrientationPatient", None)
         if ipp_raw is not None and len(ipp_raw) == 3 and iop_raw is not None and len(iop_raw) == 6:
-            plane_key = (
-                tuple(round(float(x), 1) for x in ipp_raw),
-                tuple(round(float(x), 3) for x in iop_raw),
-            )
-            if plane_key in seen_planes:
-                continue
-            seen_planes.add(plane_key)
+            ipp_v = np.array([float(x) for x in ipp_raw], dtype=np.float64)
+            iop_v = np.array([float(x) for x in iop_raw], dtype=np.float64)
+            if np.all(np.isfinite(ipp_v)) and np.all(np.isfinite(iop_v)):
+                bx = int(math.floor(ipp_v[0] * _BUCKET_SCALE))
+                by = int(math.floor(ipp_v[1] * _BUCKET_SCALE))
+                bz = int(math.floor(ipp_v[2] * _BUCKET_SCALE))
+                is_dup = False
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for dz in (-1, 0, 1):
+                            bucket = seen_plane_buckets.get((bx + dx, by + dy, bz + dz))
+                            if not bucket:
+                                continue
+                            for prev_ipp, prev_iop in bucket:
+                                if (
+                                    np.linalg.norm(ipp_v - prev_ipp) <= _IPP_TOL
+                                    and np.max(np.abs(iop_v - prev_iop)) <= _IOP_TOL
+                                ):
+                                    is_dup = True
+                                    break
+                            if is_dup:
+                                break
+                        if is_dup:
+                            break
+                    if is_dup:
+                        break
+                if is_dup:
+                    continue
+                seen_plane_buckets.setdefault((bx, by, bz), []).append((ipp_v, iop_v))
         unique_refs.append(entry)
     collapsed_from_4d = len(unique_refs) < len(ref_datasets)
     ref_datasets = unique_refs
