@@ -199,7 +199,7 @@ jobs:
           docker run --rm \
             -v "$PWD/dist/release:/dist:ro" \
             opensuse/leap:15.6 \
-            bash -eu -c "command -v python3 >/dev/null 2>&1 || zypper -n install --no-recommends python3-base; mkdir -p /tmp/verify; python3 -c \"import tarfile; tarfile.open('/dist/${ARCHIVE}').extractall('/tmp/verify')\"; dir=\$(find /tmp/verify -mindepth 1 -maxdepth 1 -type d | head -n1); bash \"\${dir}/run_ge_dataapp\" --self-check \"${CHECK_APP}\""
+            bash -eu -c "command -v python3 >/dev/null 2>&1 || { zypper -n mr -d --all && zypper -n mr -e repo-oss && zypper -n install --no-recommends python3-base; }; mkdir -p /tmp/verify; python3 -c \"import tarfile; tarfile.open('/dist/${ARCHIVE}').extractall('/tmp/verify')\"; dir=\$(find /tmp/verify -mindepth 1 -maxdepth 1 -type d | head -n1); bash \"\${dir}/run_ge_dataapp\" --self-check \"${CHECK_APP}\""
 
       - name: Upload verified bundle directly to draft GitHub Release (${{ matrix.app }})
         if: needs.resolve-target.outputs.publish_tag != ''
